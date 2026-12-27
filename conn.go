@@ -183,6 +183,16 @@ func (c *Conn) Connect() (*IdentifyResponse, error) {
 	c.r = conn
 	c.w = conn
 
+	// The read and write loops that normally close the connection are only
+	// started once the handshake has succeeded, so make sure a failed
+	// Connect does not leak the socket.
+	connected := false
+	defer func() {
+		if !connected {
+			c.conn.Close()
+		}
+	}()
+
 	_, err = c.Write(MagicV2)
 	if err != nil {
 		c.Close()
@@ -210,6 +220,7 @@ func (c *Conn) Connect() (*IdentifyResponse, error) {
 	atomic.StoreInt32(&c.readLoopRunning, 1)
 	go c.readLoop()
 	go c.writeLoop()
+	connected = true
 	return resp, nil
 }
 
