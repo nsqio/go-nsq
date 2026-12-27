@@ -12,21 +12,21 @@ jobs:
       fail-fast: false
       matrix:
         imgtag:
-          - "golang:1.23-bullseye"
-          - "golang:1.24-bullseye"
+          - "golang:1.26-trixie"
+          - "golang:1.27-trixie"
         goarch:
           - "amd64"
         nsq_ver:
-          - "nsq-1.1.0.linux-amd64.go1.10.3"
           - "nsq-1.2.0.linux-amd64.go1.12.9"
           - "nsq-1.2.1.linux-amd64.go1.16.6"
           - "nsq-1.3.0.linux-amd64.go1.21.5"
+          - "master"
         include:
-          # test 386 only against latest version of NSQ
-          - imgtag: "golang:1.24-bullseye"
+          # test 386 only against latest released version of NSQ
+          - imgtag: "golang:1.27-trixie"
             goarch: "386"
             nsq_ver: "nsq-1.3.0.linux-amd64.go1.21.5"
-          
+
     container: "${{matrix.imgtag}}"
     env:
       GOPATH: "${{github.workspace}}/go"
@@ -34,15 +34,30 @@ jobs:
       SRCDIR: "go/src/github.com/nsqio/go-nsq"
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
         with:
           path: ${{env.SRCDIR}}
 
       - name: download NSQ
+        if: matrix.nsq_ver != 'master'
         run: |
           cd ${{env.SRCDIR}}
           curl -sSL "http://bitly-downloads.s3.amazonaws.com/nsq/${{matrix.nsq_ver}}.tar.gz" \
                     | tar -xzv --strip-components=1
+
+      - name: checkout NSQ master
+        if: matrix.nsq_ver == 'master'
+        uses: actions/checkout@v7
+        with:
+          repository: nsqio/nsq
+          ref: master
+          path: nsq
+
+      - name: build NSQ master
+        if: matrix.nsq_ver == 'master'
+        run: |
+          cd nsq
+          go build -buildvcs=false -o "$GITHUB_WORKSPACE/$SRCDIR/bin/" ./apps/nsqd ./apps/nsqlookupd
 
       - name: test
         run: |
