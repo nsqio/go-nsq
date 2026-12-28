@@ -310,6 +310,7 @@ type mockProducerConn struct {
 	delegate ConnDelegate
 	closeCh  chan struct{}
 	pubCh    chan struct{}
+	pubErr   string // if set, publishes receive this error response
 }
 
 func newMockProducerConn(delegate ConnDelegate) producerConn {
@@ -342,7 +343,7 @@ func (m *mockProducerConn) Close() error {
 }
 
 func (m *mockProducerConn) WriteCommand(cmd *Command) error {
-	if bytes.Equal(cmd.Name, []byte("PUB")) {
+	if bytes.Equal(cmd.Name, []byte("PUB")) || bytes.Equal(cmd.Name, []byte("DPUB")) {
 		m.pubCh <- struct{}{}
 	}
 	return nil
@@ -354,6 +355,10 @@ func (m *mockProducerConn) router() {
 		case <-m.closeCh:
 			goto exit
 		case <-m.pubCh:
+			if m.pubErr != "" {
+				m.delegate.OnError(nil, []byte(m.pubErr))
+				continue
+			}
 			m.delegate.OnResponse(nil, framedResponse(FrameTypeResponse, []byte("OK")))
 		}
 	}
