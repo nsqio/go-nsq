@@ -110,7 +110,7 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 
 	if config.Logger != nil {
 		c.logLvl = levelUnset
-		sink := &slogSink{logger: config.Logger}
+		sink := &slogSink{config.Logger}
 		for level := range c.logger {
 			c.logger[level] = sink
 		}

@@ -102,8 +102,8 @@ func TestConnConnectClosesConnectionOnFailure(t *testing.T) {
 			addr, closed := serveHandshake(t, tc.frameType, tc.body)
 
 			config := NewConfig()
+			config.Logger = nullLogger
 			conn := NewConn(addr, config, &noopConnDelegate{})
-			conn.SetLogger(nullLogger, LogLevelError, "")
 
 			if _, err := conn.Connect(); err == nil {
 				t.Fatalf("expected Connect to fail")

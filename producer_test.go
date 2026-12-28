@@ -46,8 +46,8 @@ func TestProducerConnection(t *testing.T) {
 
 	config.LocalAddr, _ = net.ResolveTCPAddr("tcp", laddr+":0")
 
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 
 	err := w.Publish("write_test", []byte("test"))
 	if err != nil {
@@ -67,8 +67,8 @@ func TestProducerPing(t *testing.T) {
 	defer log.SetOutput(os.Stdout)
 
 	config := NewConfig()
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 
 	err := w.Ping()
 
@@ -89,8 +89,8 @@ func TestProducerPublish(t *testing.T) {
 	msgCount := 10
 
 	config := NewConfig()
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 	defer w.Stop()
 
 	for i := 0; i < msgCount; i++ {
@@ -113,8 +113,8 @@ func TestProducerMultiPublish(t *testing.T) {
 	msgCount := 10
 
 	config := NewConfig()
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 	defer w.Stop()
 
 	var testData [][]byte
@@ -140,8 +140,8 @@ func TestProducerPublishAsync(t *testing.T) {
 	msgCount := 10
 
 	config := NewConfig()
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 	defer w.Stop()
 
 	responseChan := make(chan *ProducerTransaction, msgCount)
@@ -175,8 +175,8 @@ func TestProducerMultiPublishAsync(t *testing.T) {
 	msgCount := 10
 
 	config := NewConfig()
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 	defer w.Stop()
 
 	var testData [][]byte
@@ -214,8 +214,8 @@ func TestProducerHeartbeat(t *testing.T) {
 
 	config := NewConfig()
 	config.HeartbeatInterval = 100 * time.Millisecond
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 	defer w.Stop()
 
 	err := w.Publish(topicName, []byte("publish_test_case"))
@@ -229,8 +229,8 @@ func TestProducerHeartbeat(t *testing.T) {
 
 	config = NewConfig()
 	config.HeartbeatInterval = 1000 * time.Millisecond
+	config.Logger = nullLogger
 	w, _ = NewProducer("127.0.0.1:4150", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 	defer w.Stop()
 
 	err = w.Publish(topicName, []byte("publish_test_case"))
@@ -263,8 +263,8 @@ func TestProducerHTTPConnectionFails(t *testing.T) {
 	config.LocalAddr, _ = net.ResolveTCPAddr("tcp", laddr+":0")
 	config.MaxMsgSize = 1048576
 
+	config.Logger = nullLogger
 	w, _ := NewProducer("127.0.0.1:4151", config)
-	w.SetLogger(nullLogger, LogLevelInfo)
 
 	err := w.Publish("write_test", []byte("test"))
 	if err == nil {
@@ -282,8 +282,8 @@ func readMessages(topicName string, t *testing.T, msgCount int) {
 	config := NewConfig()
 	config.DefaultRequeueDelay = 0
 	config.MaxBackoffDuration = 50 * time.Millisecond
+	config.Logger = nullLogger
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(nullLogger, LogLevelInfo)
 
 	h := &ConsumerHandler{
 		t: t,

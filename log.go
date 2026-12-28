@@ -15,22 +15,14 @@ const levelUnset LogLevel = -1
 // alongside loggers supplied to the deprecated SetLogger methods. This lets
 // those methods override (or, given nil, silence) it.
 type slogSink struct {
-	logger *slog.Logger // if nil, slog.Default() at the time of logging
-	attrs  []any        // key/value pairs added to every record
+	logger *slog.Logger
 }
 
 // Output implements the logger interface. Messages from this package are
 // written with emit instead, which preserves their structure.
 func (s *slogSink) Output(calldepth int, msg string) error {
-	s.slogger().Info(msg, s.attrs...)
+	s.logger.Info(msg)
 	return nil
-}
-
-func (s *slogSink) slogger() *slog.Logger {
-	if s.logger != nil {
-		return s.logger
-	}
-	return slog.Default()
 }
 
 // emit writes a record to the slog.Logger if its slog.Handler has lvl enabled
@@ -40,9 +32,8 @@ func (s *slogSink) slogger() *slog.Logger {
 // the record is that of the log method's caller.
 func (s *slogSink) emit(minLvl, lvl LogLevel, e logEvent, attrs ...any) {
 	ctx := context.Background()
-	logger := s.slogger()
 	level := lvl.slogLevel()
-	if lvl < minLvl || !logger.Enabled(ctx, level) {
+	if lvl < minLvl || !s.logger.Enabled(ctx, level) {
 		return
 	}
 
@@ -50,10 +41,9 @@ func (s *slogSink) emit(minLvl, lvl LogLevel, e logEvent, attrs ...any) {
 	runtime.Callers(3, pcs[:]) // skip Callers, emit and the log method
 
 	record := slog.NewRecord(time.Now(), level, e.msg, pcs[0])
-	record.Add(s.attrs...)
 	record.Add(attrs...)
 	record.Add(e.attrs...)
-	_ = logger.Handler().Handle(ctx, record)
+	_ = s.logger.Handler().Handle(ctx, record)
 }
 
 // logEnabled reports whether a message at lvl would be written to l. Use it to
@@ -63,7 +53,7 @@ func logEnabled(l logger, minLvl, lvl LogLevel) bool {
 		return false
 	}
 	if s, ok := l.(*slogSink); ok {
-		return lvl >= minLvl && s.slogger().Enabled(context.Background(), lvl.slogLevel())
+		return lvl >= minLvl && s.logger.Enabled(context.Background(), lvl.slogLevel())
 	}
 	return lvl >= minLvl.textLevel()
 }

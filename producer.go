@@ -89,12 +89,11 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 	}
 
 	// Set default logger for all log levels
-	l := &slogSink{
-		logger: config.Logger,
-		attrs:  []any{"producer_id", p.id},
-	}
-	for index := range p.logger {
-		p.logger[index] = l
+	if config.Logger != nil {
+		l := &slogSink{config.Logger.With("producer_id", p.id)}
+		for index := range p.logger {
+			p.logger[index] = l
+		}
 	}
 	return p, nil
 }

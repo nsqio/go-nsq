@@ -95,8 +95,8 @@ type Config struct {
 	// and records concerning a particular nsqd carry "nsqd". Levels are
 	// filtered by the logger's slog.Handler.
 	//
-	// If nil, a Consumer or Producer logs to slog.Default(), and a Conn created
-	// with NewConn does not log.
+	// NewConfig sets this to slog.Default(), so call slog.SetDefault before
+	// NewConfig. If nil, nothing is logged.
 	Logger *slog.Logger
 
 	// used to Initialize, Validate
@@ -207,6 +207,7 @@ func NewConfig() *Config {
 	c := &Config{
 		configHandlers: []configHandler{&structTagsConfig{}, &tlsConfig{}},
 		initialized:    true,
+		Logger:         slog.Default(),
 	}
 	if err := c.setDefaults(); err != nil {
 		panic(err.Error())

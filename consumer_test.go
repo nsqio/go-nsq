@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +25,7 @@ type MyTestHandler struct {
 	messagesFailed   int
 }
 
-var nullLogger = log.New(io.Discard, "", log.LstdFlags)
+var nullLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func (h *MyTestHandler) LogFailedMessage(message *Message) {
 	h.messagesFailed++
@@ -131,8 +131,8 @@ func TestConsumerLookupdAuthorization(t *testing.T) {
 	config := NewConfig()
 	config.AuthSecret = "AuthSecret"
 	topicName := "auth" + strconv.Itoa(int(time.Now().Unix()))
+	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(newTestLogger(t), LogLevelDebug)
 
 	var req bool
 	lookupd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -187,8 +187,8 @@ func consumerTest(t *testing.T, cb func(c *Config)) {
 		topicName = topicName + "_tls"
 	}
 	topicName = topicName + strconv.Itoa(int(time.Now().Unix()))
+	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(newTestLogger(t), LogLevelDebug)
 
 	h := &MyTestHandler{
 		t: t,

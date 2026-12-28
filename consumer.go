@@ -183,12 +183,11 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 	}
 
 	// Set default logger for all log levels
-	l := &slogSink{
-		logger: config.Logger,
-		attrs:  []any{"topic", topic, "channel", channel, "consumer_id", r.id},
-	}
-	for index := range r.logger {
-		r.logger[index] = l
+	if config.Logger != nil {
+		l := &slogSink{config.Logger.With("topic", topic, "channel", channel, "consumer_id", r.id)}
+		for index := range r.logger {
+			r.logger[index] = l
+		}
 	}
 
 	r.wg.Add(1)

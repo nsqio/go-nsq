@@ -146,14 +146,14 @@ func TestDefaultSlog(t *testing.T) {
 		log.SetFlags(flags)
 	}()
 
+	// NewConfig picks up the default logger
+	var buf bytes.Buffer
+	slog.SetDefault(newSlogConfig(&buf, slog.LevelInfo).Logger)
+
 	w, err := NewProducer("127.0.0.1:4150", NewConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// SetDefault is honored even when called after construction
-	var buf bytes.Buffer
-	slog.SetDefault(newSlogConfig(&buf, slog.LevelInfo).Logger)
 
 	w.log(LogLevelInfo, event("hello"), "hello")
 	record := decodeRecord(t, &buf)
@@ -180,6 +180,10 @@ func TestDefaultSlog(t *testing.T) {
 
 	// a handler with every level disabled receives nothing
 	slog.SetDefault(newSlogConfig(&buf, slog.LevelError+4).Logger)
+	w, err = NewProducer("127.0.0.1:4150", NewConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
 	w.log(LogLevelError, event("hello"), "hello")
 	if buf.Len() != 0 {
 		t.Fatalf("expected the handler to be disabled, got %q", buf.String())
@@ -209,5 +213,18 @@ func TestLogEnabled(t *testing.T) {
 		if got := logEnabled(tc.logger, tc.minLvl, LogLevelDebug); got != tc.expected {
 			t.Errorf("%s: expected %v, got %v", tc.name, tc.expected, got)
 		}
+	}
+}
+
+func TestNilConfigLogger(t *testing.T) {
+	config := NewConfig()
+	config.Logger = nil
+
+	w, err := NewProducer("127.0.0.1:4150", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logEnabled(w.logger[LogLevelError], w.logLvl, LogLevelError) {
+		t.Error("expected a nil Config.Logger to disable logging")
 	}
 }

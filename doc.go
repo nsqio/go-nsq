@@ -86,8 +86,8 @@ Producing messages can be done by creating an instance of a Producer.
 
 Logging
 
-Consumers and Producers log to slog.Default(). Set Config.Logger to use a
-different *slog.Logger.
+NewConfig sets Config.Logger to slog.Default(), so call slog.SetDefault first,
+or set Config.Logger to use a different *slog.Logger.
 
 	config := nsq.NewConfig()
 	config.Logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
