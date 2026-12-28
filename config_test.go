@@ -102,3 +102,21 @@ func backoffTest(t *testing.T, expected []time.Duration, cb func(c *Config) Back
 		}
 	}
 }
+
+func TestBackoffZeroMultiplierAndOverflow(t *testing.T) {
+	config := NewConfig()
+	config.BackoffMultiplier = 0
+	jitter := &FullJitterStrategy{cfg: config, rng: rand.New(rand.NewSource(99))}
+	if got := jitter.Calculate(1); got != 0 {
+		t.Fatalf("full jitter with zero multiplier: got %v, want 0", got)
+	}
+
+	config.BackoffMultiplier = time.Second
+	exp := &ExponentialStrategy{cfg: config}
+	if got := exp.Calculate(100); got <= 0 {
+		t.Fatalf("exponential backoff overflowed: got %v, want positive", got)
+	}
+	if got := jitter.Calculate(100); got < 0 {
+		t.Fatalf("full jitter backoff overflowed: got %v, want non-negative", got)
+	}
+}
