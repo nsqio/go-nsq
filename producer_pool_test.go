@@ -18,11 +18,12 @@ const (
 func newTestPool(t *testing.T, nodes ...poolNode) *ProducerPool {
 	p := &ProducerPool{}
 	for _, node := range nodes {
-		w, err := NewProducer("127.0.0.1:0", NewConfig())
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer("127.0.0.1:0", config)
 		if err != nil {
 			t.Fatal(err)
 		}
-		w.SetLogger(nullLogger, LogLevelInfo)
 		if node == nodeStopped {
 			w.Stop()
 		} else {

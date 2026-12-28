@@ -119,7 +119,9 @@ func (p *ProducerPool) retry(topic string, publish func(*Producer) error) error 
 		if err = publish(producer); err == nil {
 			return nil
 		}
-		producer.log(LogLevelWarning, "(%s) publish error - %s", producer.addr, err)
+		producer.log(LogLevelWarning, event("publish error",
+			"nsqd", producer.addr, "topic", topic, "attempt", attempt+1, "error", err),
+			"(%s) publish error - %s", producer.addr, err)
 	}
 	return err
 }
