@@ -84,5 +84,13 @@ Producing messages can be done by creating an instance of a Producer.
 	// Gracefully stop the producer when appropriate (e.g. before shutting down the service)
 	producer.Stop()
 
+Logging
+
+NewConfig sets Config.Logger to slog.Default(), so call slog.SetDefault first,
+or set Config.Logger to use a different *slog.Logger.
+
+	config := nsq.NewConfig()
+	config.Logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	consumer, err := nsq.NewConsumer("topic", "channel", config)
 */
 package nsq

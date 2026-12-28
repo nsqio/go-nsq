@@ -90,7 +90,7 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 	if !config.initialized {
 		panic("Config must be created with NewConfig()")
 	}
-	return &Conn{
+	c := &Conn{
 		addr: addr,
 
 		config:   config,
@@ -107,6 +107,15 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 		logger: make([]logger, LogLevelMax+1),
 		logFmt: make([]string, LogLevelMax+1),
 	}
+
+	if config.Logger != nil {
+		c.logLvl = levelUnset
+		sink := &slogSink{config.Logger}
+		for level := range c.logger {
+			c.logger[level] = sink
+		}
+	}
+	return c
 }
 
 // SetLogger assigns the logger to use as well as a level.
@@ -120,6 +129,8 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 // method to be implemented (such as the the stdlib log.Logger):
 //
 //	Output(calldepth int, s string)
+//
+// Deprecated: set Config.Logger to use log/slog.
 func (c *Conn) SetLogger(l logger, lvl LogLevel, format string) {
 	c.logGuard.Lock()
 	defer c.logGuard.Unlock()
@@ -134,6 +145,9 @@ func (c *Conn) SetLogger(l logger, lvl LogLevel, format string) {
 	c.logLvl = lvl
 }
 
+// SetLoggerForLevel assigns the same logger for specified `level`.
+//
+// Deprecated: set Config.Logger to use log/slog.
 func (c *Conn) SetLoggerForLevel(l logger, lvl LogLevel, format string) {
 	c.logGuard.Lock()
 	defer c.logGuard.Unlock()
@@ -146,6 +160,10 @@ func (c *Conn) SetLoggerForLevel(l logger, lvl LogLevel, format string) {
 }
 
 // SetLoggerLevel sets the package logging level.
+//
+// Deprecated: set the level on the slog.Handler instead. For records written
+// with log/slog this level can only filter out more than the handler does; it
+// cannot enable a level that the handler has disabled.
 func (c *Conn) SetLoggerLevel(lvl LogLevel) {
 	c.logGuard.Lock()
 	defer c.logGuard.Unlock()
@@ -206,12 +224,12 @@ func (c *Conn) Connect() (*IdentifyResponse, error) {
 
 	if resp != nil && resp.AuthRequired {
 		if c.config.AuthSecret == "" {
-			c.log(LogLevelError, "Auth Required")
+			c.log(LogLevelError, event("auth required"), "Auth Required")
 			return nil, errors.New("Auth Required")
 		}
 		err := c.auth(c.config.AuthSecret)
 		if err != nil {
-			c.log(LogLevelError, "Auth Failed %s", err)
+			c.log(LogLevelError, event("auth failed", "error", err), "Auth Failed %s", err)
 			return nil, err
 		}
 	}
@@ -312,7 +330,7 @@ func (c *Conn) WriteCommand(cmd *Command) error {
 exit:
 	c.mtx.Unlock()
 	if err != nil {
-		c.log(LogLevelError, "IO error - %s", err)
+		c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 		c.delegate.OnIOError(c, err)
 	}
 	return err
@@ -388,12 +406,12 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 		return nil, ErrIdentify{err.Error()}
 	}
 
-	c.log(LogLevelDebug, "IDENTIFY response: %+v", resp)
+	c.log(LogLevelDebug, event("IDENTIFY response", "response", resp), "IDENTIFY response: %+v", resp)
 
 	c.maxRdyCount = resp.MaxRdyCount
 
 	if resp.TLSv1 {
-		c.log(LogLevelInfo, "upgrading to TLS")
+		c.log(LogLevelInfo, event("upgrading to TLS"), "upgrading to TLS")
 		err := c.upgradeTLS(c.config.TlsConfig)
 		if err != nil {
 			return nil, ErrIdentify{err.Error()}
@@ -401,7 +419,7 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 	}
 
 	if resp.Deflate {
-		c.log(LogLevelInfo, "upgrading to Deflate")
+		c.log(LogLevelInfo, event("upgrading to Deflate"), "upgrading to Deflate")
 		err := c.upgradeDeflate(c.config.DeflateLevel)
 		if err != nil {
 			return nil, ErrIdentify{err.Error()}
@@ -409,7 +427,7 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 	}
 
 	if resp.Snappy {
-		c.log(LogLevelInfo, "upgrading to Snappy")
+		c.log(LogLevelInfo, event("upgrading to Snappy"), "upgrading to Snappy")
 		err := c.upgradeSnappy()
 		if err != nil {
 			return nil, ErrIdentify{err.Error()}
@@ -517,7 +535,9 @@ func (c *Conn) auth(secret string) error {
 		return err
 	}
 
-	c.log(LogLevelInfo, "Auth accepted. Identity: %q %s Permissions: %d",
+	c.log(LogLevelInfo, event("auth accepted",
+		"identity", resp.Identity, "identity_url", resp.IdentityUrl, "permission_count", resp.PermissionCount),
+		"Auth accepted. Identity: %q %s Permissions: %d",
 		resp.Identity, resp.IdentityUrl, resp.PermissionCount)
 
 	return nil
@@ -536,18 +556,18 @@ func (c *Conn) readLoop() {
 				goto exit
 			}
 			if !strings.Contains(err.Error(), "use of closed network connection") {
-				c.log(LogLevelError, "IO error - %s", err)
+				c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 				c.delegate.OnIOError(c, err)
 			}
 			goto exit
 		}
 
 		if frameType == FrameTypeResponse && bytes.Equal(data, []byte("_heartbeat_")) {
-			c.log(LogLevelDebug, "heartbeat received")
+			c.log(LogLevelDebug, event("heartbeat received"), "heartbeat received")
 			c.delegate.OnHeartbeat(c)
 			err := c.WriteCommand(Nop())
 			if err != nil {
-				c.log(LogLevelError, "IO error - %s", err)
+				c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 				c.delegate.OnIOError(c, err)
 				goto exit
 			}
@@ -560,7 +580,7 @@ func (c *Conn) readLoop() {
 		case FrameTypeMessage:
 			msg, err := DecodeMessage(data)
 			if err != nil {
-				c.log(LogLevelError, "IO error - %s", err)
+				c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 				c.delegate.OnIOError(c, err)
 				goto exit
 			}
@@ -572,10 +592,10 @@ func (c *Conn) readLoop() {
 
 			c.delegate.OnMessage(c, msg)
 		case FrameTypeError:
-			c.log(LogLevelError, "protocol error - %s", data)
+			c.log(LogLevelError, event("protocol error", "data", string(data)), "protocol error - %s", data)
 			c.delegate.OnError(c, data)
 		default:
-			c.log(LogLevelError, "IO error - %s", err)
+			c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 			c.delegate.OnIOError(c, fmt.Errorf("unknown frame type %d", frameType))
 		}
 	}
@@ -590,24 +610,25 @@ exit:
 		// writeLoop won't
 		c.close()
 	} else {
-		c.log(LogLevelWarning, "delaying close, %d outstanding messages", messagesInFlight)
+		c.log(LogLevelWarning, event("delaying close, messages outstanding", "messages_in_flight", messagesInFlight), "delaying close, %d outstanding messages", messagesInFlight)
 	}
 	c.wg.Done()
-	c.log(LogLevelInfo, "readLoop exiting")
+	c.log(LogLevelInfo, event("readLoop exiting"), "readLoop exiting")
 }
 
 func (c *Conn) writeLoop() {
 	for {
 		select {
 		case <-c.exitChan:
-			c.log(LogLevelInfo, "breaking out of writeLoop")
+			c.log(LogLevelInfo, event("breaking out of writeLoop"), "breaking out of writeLoop")
 			// Indicate drainReady because we will not pull any more off msgResponseChan
 			close(c.drainReady)
 			goto exit
 		case cmd := <-c.cmdChan:
 			err := c.WriteCommand(cmd)
 			if err != nil {
-				c.log(LogLevelError, "error sending command %s - %s", cmd, err)
+				c.log(LogLevelError, event("error sending command", "command", cmd.String(), "error", err),
+					"error sending command %s - %s", cmd, err)
 				c.close()
 				continue
 			}
@@ -616,11 +637,15 @@ func (c *Conn) writeLoop() {
 			msgsInFlight := atomic.AddInt64(&c.messagesInFlight, -1)
 
 			if resp.success {
-				c.log(LogLevelDebug, "FIN %s", resp.msg.ID)
+				if c.logEnabled(LogLevelDebug) {
+					c.log(LogLevelDebug, event("FIN", "msg_id", string(resp.msg.ID[:])), "FIN %s", resp.msg.ID)
+				}
 				c.delegate.OnMessageFinished(c, resp.msg)
 				c.delegate.OnResume(c)
 			} else {
-				c.log(LogLevelDebug, "REQ %s", resp.msg.ID)
+				if c.logEnabled(LogLevelDebug) {
+					c.log(LogLevelDebug, event("REQ", "msg_id", string(resp.msg.ID[:])), "REQ %s", resp.msg.ID)
+				}
 				c.delegate.OnMessageRequeued(c, resp.msg)
 				if resp.backoff {
 					c.delegate.OnBackoff(c)
@@ -631,7 +656,8 @@ func (c *Conn) writeLoop() {
 
 			err := c.WriteCommand(resp.cmd)
 			if err != nil {
-				c.log(LogLevelError, "error sending command %s - %s", resp.cmd, err)
+				c.log(LogLevelError, event("error sending command", "command", resp.cmd.String(), "error", err),
+					"error sending command %s - %s", resp.cmd, err)
 				c.close()
 				continue
 			}
@@ -646,7 +672,7 @@ func (c *Conn) writeLoop() {
 
 exit:
 	c.wg.Done()
-	c.log(LogLevelInfo, "writeLoop exiting")
+	c.log(LogLevelInfo, event("writeLoop exiting"), "writeLoop exiting")
 }
 
 func (c *Conn) close() {
@@ -676,7 +702,7 @@ func (c *Conn) close() {
 	//         d. trigger Delegate OnClose()
 	//
 	c.stopper.Do(func() {
-		c.log(LogLevelInfo, "beginning close")
+		c.log(LogLevelInfo, event("beginning close"), "beginning close")
 		close(c.exitChan)
 		c.conn.CloseRead()
 
@@ -705,7 +731,7 @@ func (c *Conn) cleanup() {
 		}
 		if msgsInFlight > 0 {
 			if time.Since(lastWarning) > time.Second {
-				c.log(LogLevelWarning, "draining... waiting for %d messages in flight", msgsInFlight)
+				c.log(LogLevelWarning, event("draining, waiting for messages in flight", "messages_in_flight", msgsInFlight), "draining... waiting for %d messages in flight", msgsInFlight)
 				lastWarning = time.Now()
 			}
 			continue
@@ -714,7 +740,7 @@ func (c *Conn) cleanup() {
 		// still won't be a race
 		if atomic.LoadInt32(&c.readLoopRunning) == 1 {
 			if time.Since(lastWarning) > time.Second {
-				c.log(LogLevelWarning, "draining... readLoop still running")
+				c.log(LogLevelWarning, event("draining, readLoop still running"), "draining... readLoop still running")
 				lastWarning = time.Now()
 			}
 			continue
@@ -725,7 +751,7 @@ func (c *Conn) cleanup() {
 exit:
 	ticker.Stop()
 	c.wg.Done()
-	c.log(LogLevelInfo, "finished draining, cleanup exiting")
+	c.log(LogLevelInfo, event("finished draining, cleanup exiting"), "finished draining, cleanup exiting")
 }
 
 func (c *Conn) waitForCleanup() {
@@ -733,7 +759,7 @@ func (c *Conn) waitForCleanup() {
 	// (and cleanup goroutine above) have exited
 	c.wg.Wait()
 	c.conn.CloseWrite()
-	c.log(LogLevelInfo, "clean close complete")
+	c.log(LogLevelInfo, event("clean close complete"), "clean close complete")
 	c.delegate.OnClose(c)
 }
 
@@ -760,14 +786,24 @@ func (c *Conn) onMessageTouch(m *Message) {
 	}
 }
 
-func (c *Conn) log(lvl LogLevel, line string, args ...interface{}) {
+func (c *Conn) logEnabled(lvl LogLevel) bool {
+	logger, logLvl, _ := c.getLogger(lvl)
+	return logEnabled(logger, logLvl, lvl)
+}
+
+func (c *Conn) log(lvl LogLevel, e logEvent, line string, args ...any) {
 	logger, logLvl, logFmt := c.getLogger(lvl)
 
 	if logger == nil {
 		return
 	}
 
-	if logLvl > lvl {
+	if s, ok := logger.(*slogSink); ok {
+		s.emit(logLvl, lvl, e, "nsqd", c.String())
+		return
+	}
+
+	if logLvl.textLevel() > lvl {
 		return
 	}
 

@@ -2,8 +2,6 @@ package nsq
 
 import (
 	"fmt"
-	"log"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,7 +80,7 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 		config: *config,
 
 		logger: make([]logger, int(LogLevelMax+1)),
-		logLvl: LogLevelInfo,
+		logLvl: levelUnset,
 
 		transactionChan: make(chan *ProducerTransaction),
 		exitChan:        make(chan int),
@@ -91,9 +89,11 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 	}
 
 	// Set default logger for all log levels
-	l := log.New(os.Stderr, "", log.Flags())
-	for index := range p.logger {
-		p.logger[index] = l
+	if config.Logger != nil {
+		l := &slogSink{config.Logger.With("producer_id", p.id)}
+		for index := range p.logger {
+			p.logger[index] = l
+		}
 	}
 	return p, nil
 }
@@ -121,6 +121,8 @@ func (w *Producer) Ping() error {
 // method to be implemented (such as the the stdlib log.Logger):
 //
 //	Output(calldepth int, s string)
+//
+// Deprecated: set Config.Logger to use log/slog.
 func (w *Producer) SetLogger(l logger, lvl LogLevel) {
 	w.logGuard.Lock()
 	defer w.logGuard.Unlock()
@@ -132,6 +134,8 @@ func (w *Producer) SetLogger(l logger, lvl LogLevel) {
 }
 
 // SetLoggerForLevel assigns the same logger for specified `level`.
+//
+// Deprecated: set Config.Logger to use log/slog.
 func (w *Producer) SetLoggerForLevel(l logger, lvl LogLevel) {
 	w.logGuard.Lock()
 	defer w.logGuard.Unlock()
@@ -140,6 +144,10 @@ func (w *Producer) SetLoggerForLevel(l logger, lvl LogLevel) {
 }
 
 // SetLoggerLevel sets the package logging level.
+//
+// Deprecated: set the level on the slog.Handler instead. For records written
+// with log/slog this level can only filter out more than the handler does; it
+// cannot enable a level that the handler has disabled.
 func (w *Producer) SetLoggerLevel(lvl LogLevel) {
 	w.logGuard.Lock()
 	defer w.logGuard.Unlock()
@@ -175,7 +183,7 @@ func (w *Producer) Stop() {
 		w.guard.Unlock()
 		return
 	}
-	w.log(LogLevelInfo, "(%s) stopping", w.addr)
+	w.log(LogLevelInfo, event("stopping", "nsqd", w.addr), "(%s) stopping", w.addr)
 	close(w.exitChan)
 	w.close()
 	w.guard.Unlock()
@@ -302,7 +310,7 @@ func (w *Producer) connect() error {
 		return ErrNotConnected
 	}
 
-	w.log(LogLevelInfo, "(%s) connecting to nsqd", w.addr)
+	w.log(LogLevelInfo, event("connecting to nsqd", "nsqd", w.addr), "(%s) connecting to nsqd", w.addr)
 
 	w.conn = NewConn(w.addr, &w.config, &producerConnDelegate{w})
 	w.conn.SetLoggerLevel(w.getLogLevel())
@@ -314,7 +322,7 @@ func (w *Producer) connect() error {
 	_, err := w.conn.Connect()
 	if err != nil {
 		w.conn.Close()
-		w.log(LogLevelError, "(%s) error connecting to nsqd - %s", w.addr, err)
+		w.log(LogLevelError, event("error connecting to nsqd", "nsqd", w.addr, "error", err), "(%s) error connecting to nsqd - %s", w.addr, err)
 		return err
 	}
 	atomic.StoreInt32(&w.state, StateConnected)
@@ -345,7 +353,9 @@ func (w *Producer) router() {
 			w.transactions = append(w.transactions, t)
 			err := w.conn.WriteCommand(t.cmd)
 			if err != nil {
-				w.log(LogLevelError, "(%s) sending command - %s", w.conn.String(), err)
+				w.log(LogLevelError, event("error sending command", "nsqd", w.conn.String(),
+					"topic", string(t.cmd.Params[0]),
+					"command", string(t.cmd.Name), "error", err), "(%s) sending command - %s", w.conn.String(), err)
 				w.close()
 			}
 		case data := <-w.responseChan:
@@ -362,7 +372,7 @@ func (w *Producer) router() {
 exit:
 	w.transactionCleanup()
 	w.wg.Done()
-	w.log(LogLevelInfo, "(%s) exiting router", w.conn.String())
+	w.log(LogLevelInfo, event("exiting router", "nsqd", w.conn.String()), "(%s) exiting router", w.conn.String())
 }
 
 func (w *Producer) popTransaction(frameType int32, data []byte) {
@@ -371,7 +381,9 @@ func (w *Producer) popTransaction(frameType int32, data []byte) {
 		if dataLen > 32 {
 			data = data[:32]
 		}
-		w.log(LogLevelError,
+		w.log(LogLevelError, event("unexpected response",
+			"nsqd", w.conn.String(),
+			"frame_type", frameType, "length", dataLen, "data", fmt.Sprintf("0x%x", data)),
 			"(%s) unexpected response type=%d len=%d data[:32]=0x%x",
 			w.conn.String(), frameType, dataLen, data)
 		w.close()
@@ -412,14 +424,19 @@ func (w *Producer) transactionCleanup() {
 	}
 }
 
-func (w *Producer) log(lvl LogLevel, line string, args ...interface{}) {
+func (w *Producer) log(lvl LogLevel, e logEvent, line string, args ...any) {
 	logger, logLvl := w.getLogger(lvl)
 
 	if logger == nil {
 		return
 	}
 
-	if logLvl > lvl {
+	if s, ok := logger.(*slogSink); ok {
+		s.emit(logLvl, lvl, e)
+		return
+	}
+
+	if logLvl.textLevel() > lvl {
 		return
 	}
 

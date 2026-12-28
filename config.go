@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"math"
 	"math/rand"
 	"net"
@@ -100,6 +101,16 @@ func (s *FullJitterStrategy) setConfig(cfg *Config) {
 // Use Set(option string, value interface{}) as an alternate way to set parameters
 type Config struct {
 	initialized bool
+
+	// Logger receives the log messages of a Consumer, Producer or Conn as
+	// structured records. Records from a Consumer carry "topic", "channel" and
+	// "consumer_id" attributes, records from a Producer carry "producer_id",
+	// and records concerning a particular nsqd carry "nsqd". Levels are
+	// filtered by the logger's slog.Handler.
+	//
+	// NewConfig sets this to slog.Default(), so call slog.SetDefault before
+	// NewConfig. If nil, nothing is logged.
+	Logger *slog.Logger
 
 	// used to Initialize, Validate
 	configHandlers []configHandler
@@ -209,6 +220,7 @@ func NewConfig() *Config {
 	c := &Config{
 		configHandlers: []configHandler{&structTagsConfig{}, &tlsConfig{}},
 		initialized:    true,
+		Logger:         slog.Default(),
 	}
 	if err := c.setDefaults(); err != nil {
 		panic(err.Error())

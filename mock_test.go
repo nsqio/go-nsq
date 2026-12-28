@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -17,17 +19,18 @@ type tbLog interface {
 	Log(...interface{})
 }
 
-type testLogger struct {
+type testLogWriter struct {
 	tbLog
 }
 
-func (tl *testLogger) Output(maxdepth int, s string) error {
-	tl.Log(s)
-	return nil
+func (w testLogWriter) Write(p []byte) (int, error) {
+	w.Log(strings.TrimSuffix(string(p), "\n"))
+	return len(p), nil
 }
 
-func newTestLogger(tbl tbLog) logger {
-	return &testLogger{tbl}
+// newTestLogger returns a logger that writes every level to the test log
+func newTestLogger(tbl tbLog) *slog.Logger {
+	return slog.New(slog.NewTextHandler(testLogWriter{tbl}, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
 type instruction struct {
@@ -243,8 +246,8 @@ func TestConsumerBackoff(t *testing.T) {
 	config := NewConfig()
 	config.MaxInFlight = 5
 	config.BackoffMultiplier = 10 * time.Millisecond
+	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(newTestLogger(t), LogLevelDebug)
 	q.AddHandler(&testHandler{})
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
@@ -314,8 +317,8 @@ func TestConsumerRequeueNoBackoff(t *testing.T) {
 	config := NewConfig()
 	config.MaxInFlight = 1
 	config.BackoffMultiplier = 10 * time.Millisecond
+	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(newTestLogger(t), LogLevelDebug)
 	q.AddHandler(&testHandler{})
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
@@ -384,8 +387,8 @@ func TestConsumerBackoffDisconnect(t *testing.T) {
 	config.BackoffMultiplier = 10 * time.Millisecond
 	config.LookupdPollInterval = 10 * time.Millisecond
 	config.RDYRedistributeInterval = 10 * time.Millisecond
+	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(newTestLogger(t), LogLevelDebug)
 	q.AddHandler(&testHandler{})
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
@@ -490,8 +493,8 @@ func TestConsumerPause(t *testing.T) {
 	topicName := "test_pause" + strconv.Itoa(int(time.Now().Unix()))
 	config := NewConfig()
 	config.MaxInFlight = 5
+	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
-	q.SetLogger(newTestLogger(t), LogLevelDebug)
 	q.AddHandler(&testHandler{})
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
