@@ -1,5 +1,11 @@
 ## go-nsq Change Log
 
+### 1.2.0
+
+ * Go 1.21 or later is now required.
+ * `Config.Logger` for structured logging with `log/slog` (defaults to `slog.Default()`)
+ * deprecate `SetLogger`, `SetLoggerForLevel` and `SetLoggerLevel`
+
 ### 1.1.0 - 2021-10-25
 
  * #275/#281 - support separate Logger for each log level (thanks @crazyweave)

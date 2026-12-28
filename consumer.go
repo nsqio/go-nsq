@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,7 +165,7 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 		config:  *config,
 
 		logger:      make([]logger, LogLevelMax+1),
-		logLvl:      LogLevelInfo,
+		logLvl:      levelUnset,
 		maxInFlight: int32(config.MaxInFlight),
 
 		incomingMessages: make(chan *Message),
@@ -185,7 +183,10 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 	}
 
 	// Set default logger for all log levels
-	l := log.New(os.Stderr, "", log.Flags())
+	l := &slogSink{
+		logger: config.Logger,
+		attrs:  []any{"topic", topic, "channel", channel, "consumer_id", r.id},
+	}
 	for index := range r.logger {
 		r.logger[index] = l
 	}
@@ -221,6 +222,8 @@ func (r *Consumer) conns() []*Conn {
 // method to be implemented (such as the the stdlib log.Logger):
 //
 //	Output(calldepth int, s string) error
+//
+// Deprecated: set Config.Logger to use log/slog.
 func (r *Consumer) SetLogger(l logger, lvl LogLevel) {
 	r.logGuard.Lock()
 	defer r.logGuard.Unlock()
@@ -232,6 +235,8 @@ func (r *Consumer) SetLogger(l logger, lvl LogLevel) {
 }
 
 // SetLoggerForLevel assigns the same logger for specified `level`.
+//
+// Deprecated: set Config.Logger to use log/slog.
 func (r *Consumer) SetLoggerForLevel(l logger, lvl LogLevel) {
 	r.logGuard.Lock()
 	defer r.logGuard.Unlock()
@@ -240,6 +245,10 @@ func (r *Consumer) SetLoggerForLevel(l logger, lvl LogLevel) {
 }
 
 // SetLoggerLevel sets the package logging level.
+//
+// Deprecated: set the level on the slog.Handler instead. For records written
+// with log/slog this level can only filter out more than the handler does; it
+// cannot enable a level that the handler has disabled.
 func (r *Consumer) SetLoggerLevel(lvl LogLevel) {
 	r.logGuard.Lock()
 	defer r.logGuard.Unlock()
@@ -438,7 +447,7 @@ exit:
 	if ticker != nil {
 		ticker.Stop()
 	}
-	r.log(LogLevelInfo, "exiting lookupdLoop")
+	r.log(LogLevelInfo, event("exiting lookupdLoop"), "exiting lookupdLoop")
 	r.wg.Done()
 }
 
@@ -482,7 +491,7 @@ func (r *Consumer) queryLookupd() {
 retry:
 	endpoint := r.nextLookupdEndpoint()
 
-	r.log(LogLevelInfo, "querying nsqlookupd %s", endpoint)
+	r.log(LogLevelInfo, event("querying nsqlookupd", "lookupd", endpoint), "querying nsqlookupd %s", endpoint)
 
 	var data lookupResp
 	headers := make(http.Header)
@@ -491,10 +500,10 @@ retry:
 	}
 	err := apiRequestNegotiateV1(r.lookupdHttpClient, "GET", endpoint, headers, &data)
 	if err != nil {
-		r.log(LogLevelError, "error querying nsqlookupd (%s) - %s", endpoint, err)
+		r.log(LogLevelError, event("error querying nsqlookupd", "lookupd", endpoint, "error", err), "error querying nsqlookupd (%s) - %s", endpoint, err)
 		retries++
 		if retries < 3 {
-			r.log(LogLevelInfo, "retrying with next nsqlookupd")
+			r.log(LogLevelInfo, event("retrying with next nsqlookupd"), "retrying with next nsqlookupd")
 			goto retry
 		}
 		return
@@ -514,7 +523,7 @@ retry:
 	for _, addr := range nsqdAddrs {
 		err = r.ConnectToNSQD(addr)
 		if err != nil && err != ErrAlreadyConnected {
-			r.log(LogLevelError, "(%s) error connecting to nsqd - %s", addr, err)
+			r.log(LogLevelError, event("error connecting to nsqd", "nsqd", addr, "error", err), "(%s) error connecting to nsqd - %s", addr, err)
 			continue
 		}
 	}
@@ -569,7 +578,7 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 	}
 	r.mtx.Unlock()
 
-	r.log(LogLevelInfo, "(%s) connecting to nsqd", addr)
+	r.log(LogLevelInfo, event("connecting to nsqd", "nsqd", addr), "(%s) connecting to nsqd", addr)
 
 	cleanupConnection := func() {
 		r.mtx.Lock()
@@ -586,7 +595,9 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 
 	if resp != nil {
 		if resp.MaxRdyCount < int64(r.getMaxInFlight()) {
-			r.log(LogLevelWarning,
+			r.log(LogLevelWarning, event("max RDY count less than consumer max in flight, truncation possible",
+				"nsqd", conn.String(),
+				"max_rdy_count", resp.MaxRdyCount, "max_in_flight", r.getMaxInFlight()),
 				"(%s) max RDY count %d < consumer max in flight %d, truncation possible",
 				conn.String(), resp.MaxRdyCount, r.getMaxInFlight())
 		}
@@ -707,7 +718,7 @@ func (r *Consumer) onConnResponse(c *Conn, data []byte) {
 		// server is ready for us to close (it ack'd our StartClose)
 		// we can assume we will not receive any more messages over this channel
 		// (but we can still write back responses)
-		r.log(LogLevelInfo, "(%s) received CLOSE_WAIT from nsqd", c.String())
+		r.log(LogLevelInfo, event("received CLOSE_WAIT from nsqd", "nsqd", c.String()), "(%s) received CLOSE_WAIT from nsqd", c.String())
 		c.Close()
 	}
 }
@@ -741,7 +752,7 @@ func (r *Consumer) onConnClose(c *Conn) {
 	left := len(r.connections)
 	r.mtx.Unlock()
 
-	r.log(LogLevelWarning, "there are %d connections left alive", left)
+	r.log(LogLevelInfo, event("connections left alive", "connections", left), "there are %d connections left alive", left)
 
 	if (hasRDYRetryTimer || rdyCount > 0) &&
 		(int32(left) == r.getMaxInFlight() || r.inBackoff()) {
@@ -776,7 +787,7 @@ func (r *Consumer) onConnClose(c *Conn) {
 		// try to reconnect after a bit
 		go func(addr string) {
 			for {
-				r.log(LogLevelInfo, "(%s) re-connecting in %s", addr, r.config.LookupdPollInterval)
+				r.log(LogLevelInfo, event("re-connecting to nsqd", "nsqd", addr, "delay", r.config.LookupdPollInterval), "(%s) re-connecting in %s", addr, r.config.LookupdPollInterval)
 				time.Sleep(r.config.LookupdPollInterval)
 				if atomic.LoadInt32(&r.stopFlag) == 1 {
 					break
@@ -785,12 +796,12 @@ func (r *Consumer) onConnClose(c *Conn) {
 				reconnect := indexOf(addr, r.nsqdTCPAddrs) >= 0
 				r.mtx.RUnlock()
 				if !reconnect {
-					r.log(LogLevelWarning, "(%s) skipped reconnect after removal...", addr)
+					r.log(LogLevelWarning, event("skipped reconnect after removal", "nsqd", addr), "(%s) skipped reconnect after removal...", addr)
 					return
 				}
 				err := r.ConnectToNSQD(addr)
 				if err != nil && err != ErrAlreadyConnected {
-					r.log(LogLevelError, "(%s) error connecting to nsqd - %s", addr, err)
+					r.log(LogLevelError, event("error connecting to nsqd", "nsqd", addr, "error", err), "(%s) error connecting to nsqd - %s", addr, err)
 					continue
 				}
 				break
@@ -830,7 +841,7 @@ func (r *Consumer) startStopContinueBackoff(conn *Conn, signal backoffSignal) {
 	if r.backoffCounter == 0 && backoffUpdated {
 		// exit backoff
 		count := r.perConnMaxInFlight()
-		r.log(LogLevelWarning, "exiting backoff, returning all to RDY %d", count)
+		r.log(LogLevelWarning, event("exiting backoff, returning all to RDY", "rdy", count), "exiting backoff, returning all to RDY %d", count)
 		for _, c := range r.conns() {
 			r.updateRDY(c, count)
 		}
@@ -842,7 +853,9 @@ func (r *Consumer) startStopContinueBackoff(conn *Conn, signal backoffSignal) {
 			backoffDuration = r.config.MaxBackoffDuration
 		}
 
-		r.log(LogLevelWarning, "backing off for %s (backoff level %d), setting all to RDY 0",
+		r.log(LogLevelWarning, event("backing off, setting all to RDY 0",
+			"delay", backoffDuration, "backoff_level", backoffCounter),
+			"backing off for %s (backoff level %d), setting all to RDY 0",
 			backoffDuration, backoffCounter)
 
 		// send RDY 0 immediately (to *all* connections)
@@ -868,8 +881,8 @@ func (r *Consumer) resume() {
 	// pick a random connection to test the waters
 	conns := r.conns()
 	if len(conns) == 0 {
-		r.log(LogLevelWarning, "no connection available to resume")
-		r.log(LogLevelWarning, "backing off for %s", time.Second)
+		r.log(LogLevelWarning, event("no connection available to resume"), "no connection available to resume")
+		r.log(LogLevelWarning, event("backing off", "delay", time.Second), "backing off for %s", time.Second)
 		r.backoff(time.Second)
 		return
 	}
@@ -878,15 +891,15 @@ func (r *Consumer) resume() {
 	r.rngMtx.Unlock()
 	choice := conns[idx]
 
-	r.log(LogLevelWarning,
+	r.log(LogLevelWarning, event("backoff timeout expired, sending RDY 1", "nsqd", choice.String()),
 		"(%s) backoff timeout expired, sending RDY 1",
 		choice.String())
 
 	// while in backoff only ever let 1 message at a time through
 	err := r.updateRDY(choice, 1)
 	if err != nil {
-		r.log(LogLevelWarning, "(%s) error resuming RDY 1 - %s", choice.String(), err)
-		r.log(LogLevelWarning, "backing off for %s", time.Second)
+		r.log(LogLevelWarning, event("error resuming RDY 1", "nsqd", choice.String(), "error", err), "(%s) error resuming RDY 1 - %s", choice.String(), err)
+		r.log(LogLevelWarning, event("backing off", "delay", time.Second), "backing off for %s", time.Second)
 		r.backoff(time.Second)
 		return
 	}
@@ -906,15 +919,19 @@ func (r *Consumer) maybeUpdateRDY(conn *Conn) {
 	inBackoff := r.inBackoff()
 	inBackoffTimeout := r.inBackoffTimeout()
 	if inBackoff || inBackoffTimeout {
-		r.log(LogLevelDebug, "(%s) skip sending RDY inBackoff:%v || inBackoffTimeout:%v",
-			conn, inBackoff, inBackoffTimeout)
+		if r.logEnabled(LogLevelDebug) {
+			r.log(LogLevelDebug, event("skip sending RDY",
+				"nsqd", conn.String(),
+				"in_backoff", inBackoff, "in_backoff_timeout", inBackoffTimeout), "(%s) skip sending RDY inBackoff:%v || inBackoffTimeout:%v",
+				conn, inBackoff, inBackoffTimeout)
+		}
 		return
 	}
 
 	count := r.perConnMaxInFlight()
-	r.log(LogLevelDebug, "(%s) sending RDY %d", conn, count)
+	r.log(LogLevelDebug, event("sending RDY", "nsqd", conn.String(), "rdy", count), "(%s) sending RDY %d", conn, count)
 	if err := r.updateRDY(conn, count); err != nil {
-		r.log(LogLevelWarning, "(%s) error sending RDY %d: %v", conn, count, err)
+		r.log(LogLevelWarning, event("error sending RDY", "nsqd", conn.String(), "rdy", count, "error", err), "(%s) error sending RDY %d: %v", conn, count, err)
 	}
 }
 
@@ -932,7 +949,7 @@ func (r *Consumer) rdyLoop() {
 
 exit:
 	redistributeTicker.Stop()
-	r.log(LogLevelInfo, "rdyLoop exiting")
+	r.log(LogLevelInfo, event("rdyLoop exiting"), "rdyLoop exiting")
 	r.wg.Done()
 }
 
@@ -995,7 +1012,7 @@ func (r *Consumer) sendRDY(c *Conn, count int64) error {
 
 	err := c.WriteCommand(Ready(int(count)))
 	if err != nil {
-		r.log(LogLevelError, "(%s) error sending RDY %d - %s", c.String(), count, err)
+		r.log(LogLevelError, event("error sending RDY", "nsqd", c.String(), "rdy", count, "error", err), "(%s) error sending RDY %d - %s", c.String(), count, err)
 		return err
 	}
 	return nil
@@ -1015,13 +1032,15 @@ func (r *Consumer) redistributeRDY() {
 
 	maxInFlight := r.getMaxInFlight()
 	if len(conns) > int(maxInFlight) {
-		r.log(LogLevelDebug, "redistributing RDY state (%d conns > %d max_in_flight)",
+		r.log(LogLevelDebug, event("redistributing RDY state, more connections than max_in_flight",
+			"connections", len(conns),
+			"max_in_flight", maxInFlight), "redistributing RDY state (%d conns > %d max_in_flight)",
 			len(conns), maxInFlight)
 		atomic.StoreInt32(&r.needRDYRedistributed, 1)
 	}
 
 	if r.inBackoff() && len(conns) > 1 {
-		r.log(LogLevelDebug, "redistributing RDY state (in backoff and %d conns > 1)", len(conns))
+		r.log(LogLevelDebug, event("redistributing RDY state, in backoff", "connections", len(conns)), "redistributing RDY state (in backoff and %d conns > 1)", len(conns))
 		atomic.StoreInt32(&r.needRDYRedistributed, 1)
 	}
 
@@ -1034,14 +1053,16 @@ func (r *Consumer) redistributeRDY() {
 		lastMsgDuration := time.Since(c.LastMessageTime())
 		lastRdyDuration := time.Since(c.LastRdyTime())
 		rdyCount := c.RDY()
-		r.log(LogLevelDebug, "(%s) rdy: %d (last message received %s)",
+		r.log(LogLevelDebug, event("connection RDY state",
+			"nsqd", c.String(),
+			"rdy", rdyCount, "since_last_message", lastMsgDuration), "(%s) rdy: %d (last message received %s)",
 			c.String(), rdyCount, lastMsgDuration)
 		if rdyCount > 0 {
 			if lastMsgDuration > r.config.LowRdyIdleTimeout {
-				r.log(LogLevelDebug, "(%s) idle connection, giving up RDY", c.String())
+				r.log(LogLevelDebug, event("idle connection, giving up RDY", "nsqd", c.String()), "(%s) idle connection, giving up RDY", c.String())
 				r.updateRDY(c, 0)
 			} else if lastRdyDuration > r.config.LowRdyTimeout {
-				r.log(LogLevelDebug, "(%s) RDY timeout, giving up RDY", c.String())
+				r.log(LogLevelDebug, event("RDY timeout, giving up RDY", "nsqd", c.String()), "(%s) RDY timeout, giving up RDY", c.String())
 				r.updateRDY(c, 0)
 			}
 		}
@@ -1061,7 +1082,7 @@ func (r *Consumer) redistributeRDY() {
 		c := possibleConns[i]
 		// delete
 		possibleConns = append(possibleConns[:i], possibleConns[i+1:]...)
-		r.log(LogLevelDebug, "(%s) redistributing RDY", c.String())
+		r.log(LogLevelDebug, event("redistributing RDY", "nsqd", c.String()), "(%s) redistributing RDY", c.String())
 		r.updateRDY(c, 1)
 	}
 }
@@ -1074,7 +1095,7 @@ func (r *Consumer) Stop() {
 		return
 	}
 
-	r.log(LogLevelInfo, "stopping...")
+	r.log(LogLevelInfo, event("stopping"), "stopping...")
 
 	if len(r.conns()) == 0 {
 		r.stopHandlers()
@@ -1082,7 +1103,7 @@ func (r *Consumer) Stop() {
 		for _, c := range r.conns() {
 			err := c.WriteCommand(StartClose())
 			if err != nil {
-				r.log(LogLevelError, "(%s) error sending CLS - %s", c.String(), err)
+				r.log(LogLevelError, event("error sending CLS", "nsqd", c.String(), "error", err), "(%s) error sending CLS - %s", c.String(), err)
 			}
 		}
 
@@ -1099,7 +1120,7 @@ func (r *Consumer) Stop() {
 
 func (r *Consumer) stopHandlers() {
 	r.stopHandler.Do(func() {
-		r.log(LogLevelInfo, "stopping handlers")
+		r.log(LogLevelInfo, event("stopping handlers"), "stopping handlers")
 		close(r.incomingMessages)
 	})
 }
@@ -1133,7 +1154,7 @@ func (r *Consumer) AddConcurrentHandlers(handler Handler, concurrency int) {
 }
 
 func (r *Consumer) handlerLoop(handler Handler) {
-	r.log(LogLevelDebug, "starting Handler")
+	r.log(LogLevelDebug, event("starting handler"), "starting Handler")
 
 	for {
 		message, ok := <-r.incomingMessages
@@ -1148,7 +1169,9 @@ func (r *Consumer) handlerLoop(handler Handler) {
 
 		err := handler.HandleMessage(message)
 		if err != nil {
-			r.log(LogLevelError, "Handler returned error (%s) for msg %s", err, message.ID)
+			r.log(LogLevelError, event("handler returned error",
+				"error", err, "msg_id", string(message.ID[:]),
+				"attempts", message.Attempts), "Handler returned error (%s) for msg %s", err, message.ID)
 			if !message.IsAutoResponseDisabled() {
 				message.Requeue(-1)
 			}
@@ -1161,7 +1184,7 @@ func (r *Consumer) handlerLoop(handler Handler) {
 	}
 
 exit:
-	r.log(LogLevelDebug, "stopping Handler")
+	r.log(LogLevelDebug, event("stopping handler"), "stopping Handler")
 	if atomic.AddInt32(&r.runningHandlers, -1) == 0 {
 		r.exit()
 	}
@@ -1170,7 +1193,9 @@ exit:
 func (r *Consumer) shouldFailMessage(message *Message, handler interface{}) bool {
 	// message passed the max number of attempts
 	if r.config.MaxAttempts > 0 && message.Attempts > r.config.MaxAttempts {
-		r.log(LogLevelWarning, "msg %s attempted %d times, giving up",
+		r.log(LogLevelWarning, event("message exceeded max attempts, giving up",
+			"msg_id", string(message.ID[:]),
+			"attempts", message.Attempts), "msg %s attempted %d times, giving up",
 			message.ID, message.Attempts)
 
 		logger, ok := handler.(FailedMessageLogger)
@@ -1191,14 +1216,24 @@ func (r *Consumer) exit() {
 	})
 }
 
-func (r *Consumer) log(lvl LogLevel, line string, args ...interface{}) {
+func (r *Consumer) logEnabled(lvl LogLevel) bool {
+	logger, logLvl := r.getLogger(lvl)
+	return logEnabled(logger, logLvl, lvl)
+}
+
+func (r *Consumer) log(lvl LogLevel, e logEvent, line string, args ...any) {
 	logger, logLvl := r.getLogger(lvl)
 
 	if logger == nil {
 		return
 	}
 
-	if logLvl > lvl {
+	if s, ok := logger.(*slogSink); ok {
+		s.emit(logLvl, lvl, e)
+		return
+	}
+
+	if logLvl.textLevel() > lvl {
 		return
 	}
 
