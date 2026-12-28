@@ -62,6 +62,81 @@ func TestProducerConnection(t *testing.T) {
 	}
 }
 
+func TestProducerConnectSharesInFlightAttempt(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var accepted int32
+	var connsMu sync.Mutex
+	var serverConns []net.Conn
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&accepted, 1)
+			connsMu.Lock()
+			serverConns = append(serverConns, conn)
+			connsMu.Unlock()
+		}
+	}()
+
+	config := NewConfig()
+	config.ReadTimeout = 500 * time.Millisecond
+	config.WriteTimeout = 500 * time.Millisecond
+	config.HeartbeatInterval = 100 * time.Millisecond
+
+	w, err := NewProducer(ln.Addr().String(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetLogger(nullLogger, LogLevelError)
+	defer func() {
+		w.Stop()
+		ln.Close()
+		connsMu.Lock()
+		for _, conn := range serverConns {
+			conn.Close()
+		}
+		connsMu.Unlock()
+	}()
+
+	const publishes = 4
+	start := make(chan struct{})
+	errs := make(chan error, publishes)
+	var wg sync.WaitGroup
+	for i := 0; i < publishes; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- w.Publish("write_test", []byte("test"))
+		}()
+	}
+
+	startTime := time.Now()
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(startTime)
+	close(errs)
+
+	for err := range errs {
+		if err == nil {
+			t.Fatal("expected publish to fail while connecting")
+		}
+	}
+	if got := atomic.LoadInt32(&accepted); got != 1 {
+		t.Fatalf("accepted %d connections, want 1 shared connect attempt", got)
+	}
+	if elapsed >= 2*config.ReadTimeout {
+		t.Fatalf("concurrent publishes took %s, want a single connect timeout %s", elapsed, config.ReadTimeout)
+	}
+}
+
 func TestProducerPing(t *testing.T) {
 	log.SetOutput(io.Discard)
 	defer log.SetOutput(os.Stdout)

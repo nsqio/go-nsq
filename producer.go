@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+type producerConnectAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 type producerConn interface {
 	String() string
 	SetLogger(logger, LogLevel, string)
@@ -47,6 +52,7 @@ type Producer struct {
 	exitChan            chan int
 	wg                  sync.WaitGroup
 	guard               sync.Mutex
+	connectAttempt      *producerConnectAttempt
 }
 
 // ProducerTransaction is returned by the async publish methods
@@ -288,40 +294,78 @@ func (w *Producer) sendCommandAsync(cmd *Command, doneChan chan *ProducerTransac
 
 func (w *Producer) connect() error {
 	w.guard.Lock()
-	defer w.guard.Unlock()
 
 	if atomic.LoadInt32(&w.stopFlag) == 1 {
+		w.guard.Unlock()
 		return ErrStopped
 	}
 
 	state := atomic.LoadInt32(&w.state)
 	switch {
 	case state == StateConnected:
+		w.guard.Unlock()
 		return nil
 	case state != StateInit:
+		w.guard.Unlock()
 		return ErrNotConnected
 	}
 
-	w.log(LogLevelInfo, "(%s) connecting to nsqd", w.addr)
-
-	w.conn = NewConn(w.addr, &w.config, &producerConnDelegate{w})
-	w.conn.SetLoggerLevel(w.getLogLevel())
-	format := fmt.Sprintf("%3d (%%s)", w.id)
-	for index := range w.logger {
-		w.conn.SetLoggerForLevel(w.logger[index], LogLevel(index), format)
+	if attempt := w.connectAttempt; attempt != nil {
+		w.guard.Unlock()
+		<-attempt.done
+		return attempt.err
 	}
 
-	_, err := w.conn.Connect()
-	if err != nil {
+	attempt := &producerConnectAttempt{done: make(chan struct{})}
+	w.connectAttempt = attempt
+	w.guard.Unlock()
+
+	err := w.dialProducer()
+
+	w.guard.Lock()
+	if err == nil && atomic.LoadInt32(&w.stopFlag) == 1 {
 		w.conn.Close()
+		err = ErrStopped
+	}
+	if err == nil {
+		atomic.StoreInt32(&w.state, StateConnected)
+		w.closeChan = make(chan int)
+		w.wg.Add(1)
+		go w.router()
+	}
+	attempt.err = err
+	w.connectAttempt = nil
+	close(attempt.done)
+	w.guard.Unlock()
+
+	return err
+}
+
+func (w *Producer) dialProducer() error {
+	w.log(LogLevelInfo, "(%s) connecting to nsqd", w.addr)
+
+	conn := NewConn(w.addr, &w.config, &producerConnDelegate{w})
+	conn.SetLoggerLevel(w.getLogLevel())
+	format := fmt.Sprintf("%3d (%%s)", w.id)
+	for index := range w.logger {
+		conn.SetLoggerForLevel(w.logger[index], LogLevel(index), format)
+	}
+
+	_, err := conn.Connect()
+	if err != nil {
+		conn.Close()
 		w.log(LogLevelError, "(%s) error connecting to nsqd - %s", w.addr, err)
 		return err
 	}
-	atomic.StoreInt32(&w.state, StateConnected)
-	w.closeChan = make(chan int)
-	w.wg.Add(1)
-	go w.router()
 
+	w.guard.Lock()
+	if atomic.LoadInt32(&w.stopFlag) == 1 {
+		w.guard.Unlock()
+		conn.Close()
+		return ErrStopped
+	}
+	w.conn = conn
+	w.guard.Unlock()
 	return nil
 }
 
