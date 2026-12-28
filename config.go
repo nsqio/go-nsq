@@ -40,11 +40,22 @@ type ExponentialStrategy struct {
 	cfg *Config
 }
 
+// backoffDuration returns BackoffMultiplier * 2^attempt, saturating at the
+// maximum duration instead of overflowing to a negative value.
+func backoffDuration(cfg *Config, attempt int) time.Duration {
+	if cfg.BackoffMultiplier <= 0 {
+		return 0
+	}
+	d := cfg.BackoffMultiplier * time.Duration(math.Pow(2, float64(attempt)))
+	if d <= 0 {
+		return time.Duration(math.MaxInt64)
+	}
+	return d
+}
+
 // Calculate returns a duration of time: 2 ^ attempt
 func (s *ExponentialStrategy) Calculate(attempt int) time.Duration {
-	backoffDuration := s.cfg.BackoffMultiplier *
-		time.Duration(math.Pow(2, float64(attempt)))
-	return backoffDuration
+	return backoffDuration(s.cfg, attempt)
 }
 
 func (s *ExponentialStrategy) setConfig(cfg *Config) {
@@ -69,9 +80,11 @@ func (s *FullJitterStrategy) Calculate(attempt int) time.Duration {
 		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 	})
 
-	backoffDuration := s.cfg.BackoffMultiplier *
-		time.Duration(math.Pow(2, float64(attempt)))
-	return time.Duration(s.rng.Int63n(int64(backoffDuration)))
+	d := backoffDuration(s.cfg, attempt)
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(s.rng.Int63n(int64(d)))
 }
 
 func (s *FullJitterStrategy) setConfig(cfg *Config) {
