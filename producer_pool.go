@@ -91,6 +91,21 @@ func (p *ProducerPool) DeferredPublishAsync(topic string, delay time.Duration, b
 	}, doneChan, args)
 }
 
+// MultiPublish is Publish for a slice of message bodies
+func (p *ProducerPool) MultiPublish(topic string, body [][]byte) error {
+	return p.retry(func(producer *Producer) error {
+		return producer.MultiPublish(topic, body)
+	})
+}
+
+// MultiPublishAsync is PublishAsync for a slice of message bodies
+func (p *ProducerPool) MultiPublishAsync(topic string, body [][]byte, doneChan chan *ProducerTransaction,
+	args ...interface{}) error {
+	return p.retryAsync(func(producer *Producer, ch chan *ProducerTransaction) error {
+		return producer.MultiPublishAsync(topic, body, ch, args...)
+	}, doneChan, args)
+}
+
 // Stop stops every Producer in the pool
 //
 // NOTE: this blocks until completion

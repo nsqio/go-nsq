@@ -343,7 +343,8 @@ func (m *mockProducerConn) Close() error {
 }
 
 func (m *mockProducerConn) WriteCommand(cmd *Command) error {
-	if bytes.Equal(cmd.Name, []byte("PUB")) || bytes.Equal(cmd.Name, []byte("DPUB")) {
+	if bytes.Equal(cmd.Name, []byte("PUB")) || bytes.Equal(cmd.Name, []byte("DPUB")) ||
+		bytes.Equal(cmd.Name, []byte("MPUB")) {
 		m.pubCh <- struct{}{}
 	}
 	return nil

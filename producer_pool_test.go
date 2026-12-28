@@ -89,6 +89,14 @@ func TestProducerPoolPublish(t *testing.T) {
 				return p.DeferredPublishAsync("topic", time.Second, []byte("body"), doneChan, "arg")
 			}).Error
 		},
+		"MultiPublish": func(t *testing.T, p *ProducerPool) error {
+			return p.MultiPublish("topic", [][]byte{[]byte("body")})
+		},
+		"MultiPublishAsync": func(t *testing.T, p *ProducerPool) error {
+			return awaitAsync(t, func(doneChan chan *ProducerTransaction) error {
+				return p.MultiPublishAsync("topic", [][]byte{[]byte("body")}, doneChan, "arg")
+			}).Error
+		},
 	}
 	for method, publish := range publishers {
 		for _, tc := range tests {
@@ -124,6 +132,8 @@ func TestProducerPoolEmpty(t *testing.T) {
 		p.Publish("topic", nil),
 		p.DeferredPublish("topic", time.Second, nil),
 		p.PublishAsync("topic", nil, nil),
+		p.MultiPublish("topic", nil),
+		p.MultiPublishAsync("topic", nil, nil),
 		p.DeferredPublishAsync("topic", time.Second, nil, nil),
 	} {
 		if !errors.Is(err, errNoProducers) {
