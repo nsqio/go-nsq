@@ -42,23 +42,6 @@ func newTestPool(t *testing.T, nodes ...poolNode) *ProducerPool {
 	return p
 }
 
-func awaitAsync(t *testing.T, publish func(chan *ProducerTransaction) error) *ProducerTransaction {
-	doneChan := make(chan *ProducerTransaction, 1)
-	if err := publish(doneChan); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case tr := <-doneChan:
-		if len(tr.Args) != 1 || tr.Args[0] != "arg" {
-			t.Errorf("unexpected args %v", tr.Args)
-		}
-		return tr
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for transaction")
-		return nil
-	}
-}
-
 func TestProducerPoolPublish(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -79,23 +62,8 @@ func TestProducerPoolPublish(t *testing.T) {
 		"DeferredPublish": func(t *testing.T, p *ProducerPool) error {
 			return p.DeferredPublish("topic", time.Second, []byte("body"))
 		},
-		"PublishAsync": func(t *testing.T, p *ProducerPool) error {
-			return awaitAsync(t, func(doneChan chan *ProducerTransaction) error {
-				return p.PublishAsync("topic", []byte("body"), doneChan, "arg")
-			}).Error
-		},
-		"DeferredPublishAsync": func(t *testing.T, p *ProducerPool) error {
-			return awaitAsync(t, func(doneChan chan *ProducerTransaction) error {
-				return p.DeferredPublishAsync("topic", time.Second, []byte("body"), doneChan, "arg")
-			}).Error
-		},
 		"MultiPublish": func(t *testing.T, p *ProducerPool) error {
 			return p.MultiPublish("topic", [][]byte{[]byte("body")})
-		},
-		"MultiPublishAsync": func(t *testing.T, p *ProducerPool) error {
-			return awaitAsync(t, func(doneChan chan *ProducerTransaction) error {
-				return p.MultiPublishAsync("topic", [][]byte{[]byte("body")}, doneChan, "arg")
-			}).Error
 		},
 	}
 	for method, publish := range publishers {
@@ -131,10 +99,7 @@ func TestProducerPoolEmpty(t *testing.T) {
 	for _, err := range []error{
 		p.Publish("topic", nil),
 		p.DeferredPublish("topic", time.Second, nil),
-		p.PublishAsync("topic", nil, nil),
 		p.MultiPublish("topic", nil),
-		p.MultiPublishAsync("topic", nil, nil),
-		p.DeferredPublishAsync("topic", time.Second, nil, nil),
 	} {
 		if !errors.Is(err, errNoProducers) {
 			t.Errorf("unexpected error %v", err)

@@ -67,43 +67,11 @@ func (p *ProducerPool) DeferredPublish(topic string, delay time.Duration, body [
 	})
 }
 
-// PublishAsync does a round-robin asynchronous publish, retrying as Publish does.
-//
-// Exactly one ProducerTransaction, holding the result of the last attempt and the
-// supplied args, is sent to doneChan (if not nil). The body must not be modified
-// until then.
-//
-// The returned error is non-nil only if the pool is empty; publish errors are
-// reported on doneChan.
-func (p *ProducerPool) PublishAsync(topic string, body []byte, doneChan chan *ProducerTransaction,
-	args ...interface{}) error {
-	return p.retryAsync(func(producer *Producer, ch chan *ProducerTransaction) error {
-		return producer.PublishAsync(topic, body, ch, args...)
-	}, doneChan, args)
-}
-
-// DeferredPublishAsync is PublishAsync where the message will queue at the channel
-// level until the delay expires
-func (p *ProducerPool) DeferredPublishAsync(topic string, delay time.Duration, body []byte,
-	doneChan chan *ProducerTransaction, args ...interface{}) error {
-	return p.retryAsync(func(producer *Producer, ch chan *ProducerTransaction) error {
-		return producer.DeferredPublishAsync(topic, delay, body, ch, args...)
-	}, doneChan, args)
-}
-
 // MultiPublish is Publish for a slice of message bodies
 func (p *ProducerPool) MultiPublish(topic string, body [][]byte) error {
 	return p.retry(func(producer *Producer) error {
 		return producer.MultiPublish(topic, body)
 	})
-}
-
-// MultiPublishAsync is PublishAsync for a slice of message bodies
-func (p *ProducerPool) MultiPublishAsync(topic string, body [][]byte, doneChan chan *ProducerTransaction,
-	args ...interface{}) error {
-	return p.retryAsync(func(producer *Producer, ch chan *ProducerTransaction) error {
-		return producer.MultiPublishAsync(topic, body, ch, args...)
-	}, doneChan, args)
 }
 
 // Stop stops every Producer in the pool
@@ -145,40 +113,4 @@ func (p *ProducerPool) retry(publish func(*Producer) error) error {
 		producer.log(LogLevelWarning, "(%s) publish error - %s", producer.addr, err)
 	}
 	return err
-}
-
-// retryAsync is retry in the background, sending the final result to doneChan.
-// publish must send one transaction to ch if, and only if, it returns nil.
-func (p *ProducerPool) retryAsync(publish func(producer *Producer, ch chan *ProducerTransaction) error,
-	doneChan chan *ProducerTransaction, args []interface{}) error {
-	if len(p.Producers) == 0 {
-		return errNoProducers
-	}
-
-	start, attempts := p.pick()
-
-	go func() {
-		ch := make(chan *ProducerTransaction, 1)
-		var t *ProducerTransaction
-
-		for attempt := 0; attempt < attempts; attempt++ {
-			producer := p.Producers[(start+attempt)%len(p.Producers)]
-
-			if err := publish(producer, ch); err == nil {
-				t = <-ch
-			} else {
-				t = &ProducerTransaction{Error: err, Args: args}
-			}
-			if t.Error == nil {
-				break
-			}
-			producer.log(LogLevelWarning, "(%s) publish error - %s", producer.addr, t.Error)
-		}
-
-		if doneChan != nil {
-			doneChan <- t
-		}
-	}()
-
-	return nil
 }
