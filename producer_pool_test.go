@@ -117,3 +117,20 @@ func TestNewProducerPool(t *testing.T) {
 		t.Errorf("unexpected pool %+v", p)
 	}
 }
+
+func TestProducerPoolInvalidTopic(t *testing.T) {
+	p := newTestPool(t, nodeOK)
+	body := []byte("body")
+	for _, err := range []error{
+		p.Publish("bad topic", body),
+		p.DeferredPublish("bad topic", time.Second, body),
+		p.MultiPublish("bad topic", [][]byte{body}),
+	} {
+		if !errors.Is(err, errInvalidTopic) {
+			t.Errorf("unexpected error %v", err)
+		}
+	}
+	if p.next != 0 {
+		t.Error("invalid topic was sent to a producer")
+	}
+}

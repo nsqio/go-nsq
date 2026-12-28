@@ -9,7 +9,10 @@ import (
 // defaultMaxAttempts is the MaxAttempts set by NewProducerPool
 const defaultMaxAttempts = 3
 
-var errNoProducers = errors.New("no producers")
+var (
+	errNoProducers  = errors.New("no producers")
+	errInvalidTopic = errors.New("invalid topic name")
+)
 
 // ProducerPool provides a round robin publish to a pool of producers with built in retry
 //
@@ -54,7 +57,7 @@ func NewProducerPool(addrs []string, cfg *Config) (*ProducerPool, error) {
 // against the next producers in the pool, up to MaxAttempts in total.
 // The error from the last attempt is returned.
 func (p *ProducerPool) Publish(topic string, body []byte) error {
-	return p.retry(func(producer *Producer) error {
+	return p.retry(topic, func(producer *Producer) error {
 		return producer.Publish(topic, body)
 	})
 }
@@ -62,14 +65,14 @@ func (p *ProducerPool) Publish(topic string, body []byte) error {
 // DeferredPublish is Publish where the message will queue at the channel level
 // until the delay expires
 func (p *ProducerPool) DeferredPublish(topic string, delay time.Duration, body []byte) error {
-	return p.retry(func(producer *Producer) error {
+	return p.retry(topic, func(producer *Producer) error {
 		return producer.DeferredPublish(topic, delay, body)
 	})
 }
 
 // MultiPublish is Publish for a slice of message bodies
 func (p *ProducerPool) MultiPublish(topic string, body [][]byte) error {
-	return p.retry(func(producer *Producer) error {
+	return p.retry(topic, func(producer *Producer) error {
 		return producer.MultiPublish(topic, body)
 	})
 }
@@ -97,9 +100,15 @@ func (p *ProducerPool) pick() (start, attempts int) {
 }
 
 // retry calls publish with successive producers until it succeeds
-func (p *ProducerPool) retry(publish func(*Producer) error) error {
+//
+// An invalid topic is rejected up front; no nsqd can accept it, and each one
+// closes the connection when sent it.
+func (p *ProducerPool) retry(topic string, publish func(*Producer) error) error {
 	if len(p.Producers) == 0 {
 		return errNoProducers
+	}
+	if !IsValidTopicName(topic) {
+		return errInvalidTopic
 	}
 
 	start, attempts := p.pick()
