@@ -120,3 +120,32 @@ func TestBackoffZeroMultiplierAndOverflow(t *testing.T) {
 		t.Fatalf("full jitter backoff overflowed: got %v, want non-negative", got)
 	}
 }
+
+func TestConfigSetRejectsOverflowingValues(t *testing.T) {
+	for _, tc := range []struct {
+		option string
+		value  interface{}
+	}{
+		{"max_attempts", "65536"},
+		{"max_attempts", -1},
+		{"max_attempts", 65537},
+		{"sample_rate", int64(4294967297)},
+		{"max_msg_size", "4294967297"},
+		{"output_buffer_size", ^uint64(0)},
+		{"output_buffer_size", uint64(1) << 63},
+	} {
+		c := NewConfig()
+		if err := c.Set(tc.option, tc.value); err == nil {
+			t.Errorf("Set(%q, %v) succeeded, want overflow error (max_attempts=%d sample_rate=%d max_msg_size=%d)",
+				tc.option, tc.value, c.MaxAttempts, c.SampleRate, c.MaxMsgSize)
+		}
+	}
+
+	c := NewConfig()
+	if err := c.Set("max_attempts", "65535"); err != nil {
+		t.Errorf("Set(max_attempts, 65535) failed: %v", err)
+	}
+	if c.MaxAttempts != 65535 {
+		t.Errorf("max_attempts = %d, want 65535", c.MaxAttempts)
+	}
+}
