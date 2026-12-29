@@ -507,6 +507,32 @@ func TestProducerPingWriteError(t *testing.T) {
 	})
 }
 
+// The router blocks while delivering a completion to a doneChan that is not yet
+// being received from. A Ping must not depend on it, as the caller may only
+// receive once the Ping returns.
+func TestProducerPingDuringBlockedCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newGatedProducer(t, &gatedConn{})
+		defer w.Stop()
+
+		done := make(chan *ProducerTransaction)
+		if err := w.PublishAsyncWithContext(context.Background(), "topic", nil, done); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		w.onConnResponse(nil, []byte("OK"))
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := w.PingWithContext(ctx); err != nil {
+			t.Error(err)
+		}
+		<-done
+		w.onConnClose(nil)
+	})
+}
+
 // A publish can wait indefinitely for its response, so it must not keep the
 // message body alive once written.
 func TestProducerReleasesWrittenCommand(t *testing.T) {
