@@ -377,6 +377,13 @@ func (c *Conn) WriteCommandWithContext(ctx context.Context, cmd *Command) error 
 		return ctx.Err()
 	}
 
+	// select picks at random when the semaphore and ctx are both ready. Nothing
+	// has been written, so this is not an IO error
+	if err := ctx.Err(); err != nil {
+		<-c.writeSem
+		return err
+	}
+
 	err := c.writeCommand(ctx, cmd)
 
 	<-c.writeSem
@@ -389,11 +396,6 @@ func (c *Conn) WriteCommandWithContext(ctx context.Context, cmd *Command) error 
 
 // writeCommand writes and flushes cmd. The caller must hold writeSem.
 func (c *Conn) writeCommand(ctx context.Context, cmd *Command) (err error) {
-	// select picks at random when the semaphore and ctx are both ready
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
 	if ctx.Done() != nil {
 		// closing the socket unblocks a pending write
 		conn := c.conn
