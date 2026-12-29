@@ -2,6 +2,7 @@ package nsq
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -586,7 +587,7 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 		conn.Close()
 	}
 
-	resp, err := conn.Connect()
+	resp, err := conn.ConnectWithContext(context.Background())
 	if err != nil {
 		cleanupConnection()
 		return err
@@ -603,7 +604,7 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 	}
 
 	cmd := Subscribe(r.topic, r.channel)
-	err = conn.WriteCommand(cmd)
+	err = conn.WriteCommandWithContext(context.Background(), cmd)
 	if err != nil {
 		cleanupConnection()
 		return fmt.Errorf("[%s] failed to subscribe to %s:%s - %s",
@@ -1009,7 +1010,7 @@ func (r *Consumer) sendRDY(c *Conn, count int64) error {
 		return nil
 	}
 
-	err := c.WriteCommand(Ready(int(count)))
+	err := c.WriteCommandWithContext(context.Background(), Ready(int(count)))
 	if err != nil {
 		r.log(LogLevelError, event("error sending RDY", "nsqd", c.String(), "rdy", count, "error", err), "(%s) error sending RDY %d - %s", c.String(), count, err)
 		return err
@@ -1100,7 +1101,7 @@ func (r *Consumer) Stop() {
 		r.stopHandlers()
 	} else {
 		for _, c := range r.conns() {
-			err := c.WriteCommand(StartClose())
+			err := c.WriteCommandWithContext(context.Background(), StartClose())
 			if err != nil {
 				r.log(LogLevelError, event("error sending CLS", "nsqd", c.String(), "error", err), "(%s) error sending CLS - %s", c.String(), err)
 			}

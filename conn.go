@@ -56,7 +56,9 @@ type Conn struct {
 	lastRdyTimestamp int64
 	lastMsgTimestamp int64
 
-	mtx sync.Mutex
+	// writeSem serializes commands. It is a channel rather than a mutex so that
+	// waiting for it can be abandoned.
+	writeSem chan struct{}
 
 	config *Config
 
@@ -96,6 +98,8 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 
 		config:   config,
 		delegate: delegate,
+
+		writeSem: make(chan struct{}, 1),
 
 		maxRdyCount:      2500,
 		lastMsgTimestamp: time.Now().UnixNano(),
@@ -186,15 +190,22 @@ func (c *Conn) getLogLevel() LogLevel {
 	return c.logLvl
 }
 
-// Connect dials and bootstraps the nsqd connection
-// (including IDENTIFY) and returns the IdentifyResponse
+// Connect calls [Conn.ConnectWithContext] with [context.Background].
+//
+// Deprecated: use [Conn.ConnectWithContext].
+//
+//go:fix inline
 func (c *Conn) Connect() (*IdentifyResponse, error) {
-	return c.connect(context.Background())
+	return c.ConnectWithContext(context.Background())
 }
 
-// connect is Connect, abandoning the attempt if ctx is done before the
-// connection is established. ctx has no effect on the connection after that.
-func (c *Conn) connect(ctx context.Context) (resp *IdentifyResponse, err error) {
+// ConnectWithContext dials and bootstraps the nsqd connection
+// (including IDENTIFY) and returns the IdentifyResponse
+//
+// The attempt is abandoned, and an error wrapping ctx.Err() returned, if ctx is
+// done before the connection is established. ctx has no effect on the
+// connection after that.
+func (c *Conn) ConnectWithContext(ctx context.Context) (resp *IdentifyResponse, err error) {
 	dialer := &net.Dialer{
 		LocalAddr: c.config.LocalAddr,
 		Timeout:   c.config.DialTimeout,
@@ -233,7 +244,7 @@ func (c *Conn) connect(ctx context.Context) (resp *IdentifyResponse, err error) 
 		return nil, fmt.Errorf("[%s] failed to write magic - %s", c.addr, err)
 	}
 
-	resp, err = c.identify()
+	resp, err = c.identify(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +254,7 @@ func (c *Conn) connect(ctx context.Context) (resp *IdentifyResponse, err error) 
 			c.log(LogLevelError, event("auth required"), "Auth Required")
 			return nil, errors.New("Auth Required")
 		}
-		err := c.auth(c.config.AuthSecret)
+		err := c.auth(ctx, c.config.AuthSecret)
 		if err != nil {
 			c.log(LogLevelError, event("auth failed", "error", err), "Auth Failed %s", err)
 			return nil, err
@@ -337,24 +348,68 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return c.w.Write(p)
 }
 
-// WriteCommand is a goroutine safe method to write a Command
-// to this connection, and flush.
+// WriteCommand calls [Conn.WriteCommandWithContext] with [context.Background].
+//
+// Deprecated: use [Conn.WriteCommandWithContext].
+//
+//go:fix inline
 func (c *Conn) WriteCommand(cmd *Command) error {
-	c.mtx.Lock()
+	return c.WriteCommandWithContext(context.Background(), cmd)
+}
 
-	_, err := cmd.WriteTo(c)
-	if err != nil {
-		goto exit
+// WriteCommandWithContext is a goroutine safe method to write a Command
+// to this connection, and flush.
+//
+// If ctx is done before the write starts, including while waiting for another
+// write to finish, nothing is written, ctx.Err() is returned and the connection
+// is unaffected.
+//
+// If ctx is done during the write, the connection is closed, as a partially
+// written command cannot be recovered from, and an error wrapping ctx.Err() is
+// returned. The command may or may not have reached `nsqd`.
+func (c *Conn) WriteCommandWithContext(ctx context.Context, cmd *Command) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	err = c.Flush()
+	select {
+	case c.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
-exit:
-	c.mtx.Unlock()
+	err := c.writeCommand(ctx, cmd)
+
+	<-c.writeSem
 	if err != nil {
 		c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 		c.delegate.OnIOError(c, err)
 	}
 	return err
+}
+
+// writeCommand writes and flushes cmd. The caller must hold writeSem.
+func (c *Conn) writeCommand(ctx context.Context, cmd *Command) (err error) {
+	// select picks at random when the semaphore and ctx are both ready
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if ctx.Done() != nil {
+		// closing the socket unblocks a pending write
+		conn := c.conn
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		defer func() {
+			// false means that the socket is being closed
+			if !stop() {
+				err = fmt.Errorf("write abandoned - %w", ctx.Err())
+			}
+		}()
+	}
+
+	if _, err := cmd.WriteTo(c); err != nil {
+		return err
+	}
+	return c.Flush()
 }
 
 type flusher interface {
@@ -369,7 +424,7 @@ func (c *Conn) Flush() error {
 	return nil
 }
 
-func (c *Conn) identify() (*IdentifyResponse, error) {
+func (c *Conn) identify(ctx context.Context) (*IdentifyResponse, error) {
 	ci := make(map[string]interface{})
 	ci["client_id"] = c.config.ClientID
 	ci["hostname"] = c.config.Hostname
@@ -401,7 +456,7 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 		return nil, ErrIdentify{err.Error()}
 	}
 
-	err = c.WriteCommand(cmd)
+	err = c.WriteCommandWithContext(ctx, cmd)
 	if err != nil {
 		return nil, ErrIdentify{err.Error()}
 	}
@@ -530,13 +585,13 @@ func (c *Conn) upgradeSnappy() error {
 	return nil
 }
 
-func (c *Conn) auth(secret string) error {
+func (c *Conn) auth(ctx context.Context, secret string) error {
 	cmd, err := Auth(secret)
 	if err != nil {
 		return err
 	}
 
-	err = c.WriteCommand(cmd)
+	err = c.WriteCommandWithContext(ctx, cmd)
 	if err != nil {
 		return err
 	}
@@ -586,7 +641,7 @@ func (c *Conn) readLoop() {
 		if frameType == FrameTypeResponse && bytes.Equal(data, []byte("_heartbeat_")) {
 			c.log(LogLevelDebug, event("heartbeat received"), "heartbeat received")
 			c.delegate.OnHeartbeat(c)
-			err := c.WriteCommand(Nop())
+			err := c.WriteCommandWithContext(context.Background(), Nop())
 			if err != nil {
 				c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 				c.delegate.OnIOError(c, err)
@@ -646,7 +701,7 @@ func (c *Conn) writeLoop() {
 			close(c.drainReady)
 			goto exit
 		case cmd := <-c.cmdChan:
-			err := c.WriteCommand(cmd)
+			err := c.WriteCommandWithContext(context.Background(), cmd)
 			if err != nil {
 				c.log(LogLevelError, event("error sending command", "command", cmd.String(), "error", err),
 					"error sending command %s - %s", cmd, err)
@@ -675,7 +730,7 @@ func (c *Conn) writeLoop() {
 				}
 			}
 
-			err := c.WriteCommand(resp.cmd)
+			err := c.WriteCommandWithContext(context.Background(), resp.cmd)
 			if err != nil {
 				c.log(LogLevelError, event("error sending command", "command", resp.cmd.String(), "error", err),
 					"error sending command %s - %s", resp.cmd, err)

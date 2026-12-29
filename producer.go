@@ -15,9 +15,9 @@ type producerConn interface {
 	SetLogger(logger, LogLevel, string)
 	SetLoggerLevel(LogLevel)
 	SetLoggerForLevel(logger, LogLevel, string)
-	connect(context.Context) (*IdentifyResponse, error)
+	ConnectWithContext(context.Context) (*IdentifyResponse, error)
 	Close() error
-	WriteCommand(*Command) error
+	WriteCommandWithContext(context.Context, *Command) error
 }
 
 // Producer is a high-level type to publish to NSQ.
@@ -25,6 +25,22 @@ type producerConn interface {
 // A Producer instance is 1:1 with a destination `nsqd`
 // and will lazily connect to that instance (and re-connect)
 // when Publish commands are executed.
+//
+// # Contexts
+//
+// A method that takes a context returns ctx.Err(), having sent nothing, if ctx
+// is done before the command is handed to the connection. That includes time
+// spent waiting to connect; a connect attempt is shared between callers and
+// carries on for the others.
+//
+// A synchronous publish also returns ctx.Err() if ctx is done while waiting for
+// the response. The command has been sent at that point, so `nsqd` may still
+// accept the message. The connection, and other publishes on it, are unaffected.
+// A command being written is not interrupted, so the return can be delayed by up
+// to Config.WriteTimeout.
+//
+// An async publish uses ctx only until it returns. Cancelling ctx afterwards has
+// no effect on the publish or on what is sent to `doneChan`.
 type Producer struct {
 	id     int64
 	addr   string
@@ -58,8 +74,9 @@ type Producer struct {
 type ProducerTransaction struct {
 	cmd      *Command
 	doneChan chan *ProducerTransaction
+	written  chan struct{} // if set, closed once cmd has been written
 	Error    error         // the error (or nil) of the publish command
-	Args     []interface{} // the slice of variadic arguments passed to PublishAsync or MultiPublishAsync
+	Args     []interface{} // the slice of variadic arguments passed to the async publish method
 }
 
 func (t *ProducerTransaction) finish() {
@@ -106,21 +123,34 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 	return p, nil
 }
 
-// Ping causes the Producer to connect to it's configured nsqd (if not already
+// Ping calls [Producer.PingWithContext] with [context.Background].
+//
+// Deprecated: use [Producer.PingWithContext].
+//
+//go:fix inline
+func (w *Producer) Ping() error {
+	return w.PingWithContext(context.Background())
+}
+
+// PingWithContext causes the Producer to connect to it's configured nsqd (if not already
 // connected) and send a `Nop` command, returning any error that might occur.
 //
 // This method can be used to verify that a newly-created Producer instance is
 // configured correctly, rather than relying on the lazy "connect on Publish"
 // behavior of a Producer.
-func (w *Producer) Ping() error {
+func (w *Producer) PingWithContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if atomic.LoadInt32(&w.state) != StateConnected {
-		err := w.connect(context.Background())
+		err := w.connect(ctx)
 		if err != nil {
 			return err
 		}
 	}
 
-	return w.conn.WriteCommand(Nop())
+	return w.conn.WriteCommandWithContext(ctx, Nop())
 }
 
 // SetLogger assigns the logger to use as well as a level
@@ -198,58 +228,115 @@ func (w *Producer) Stop() {
 	w.wg.Wait()
 }
 
-// PublishAsync publishes a message body to the specified topic
-// but does not wait for the response from `nsqd`.
+// PublishAsync calls [Producer.PublishAsyncWithContext] with [context.Background].
 //
-// When the Producer eventually receives the response from `nsqd`,
-// the supplied `doneChan` (if specified)
-// will receive a `ProducerTransaction` instance with the supplied variadic arguments
-// and the response error if present
+// Deprecated: use [Producer.PublishAsyncWithContext].
+//
+//go:fix inline
 func (w *Producer) PublishAsync(topic string, body []byte, doneChan chan *ProducerTransaction,
 	args ...interface{}) error {
-	return w.sendCommandAsync(Publish(topic, body), doneChan, args)
+	return w.PublishAsyncWithContext(context.Background(), topic, body, doneChan, args...)
 }
 
-// MultiPublishAsync publishes a slice of message bodies to the specified topic
+// PublishAsyncWithContext publishes a message body to the specified topic
 // but does not wait for the response from `nsqd`.
 //
 // When the Producer eventually receives the response from `nsqd`,
 // the supplied `doneChan` (if specified)
 // will receive a `ProducerTransaction` instance with the supplied variadic arguments
 // and the response error if present
+func (w *Producer) PublishAsyncWithContext(ctx context.Context, topic string, body []byte, doneChan chan *ProducerTransaction,
+	args ...interface{}) error {
+	return w.sendCommandAsync(ctx, Publish(topic, body), doneChan, args)
+}
+
+// MultiPublishAsync calls [Producer.MultiPublishAsyncWithContext] with [context.Background].
+//
+// Deprecated: use [Producer.MultiPublishAsyncWithContext].
+//
+//go:fix inline
 func (w *Producer) MultiPublishAsync(topic string, body [][]byte, doneChan chan *ProducerTransaction,
+	args ...interface{}) error {
+	return w.MultiPublishAsyncWithContext(context.Background(), topic, body, doneChan, args...)
+}
+
+// MultiPublishAsyncWithContext publishes a slice of message bodies to the specified topic
+// but does not wait for the response from `nsqd`.
+//
+// When the Producer eventually receives the response from `nsqd`,
+// the supplied `doneChan` (if specified)
+// will receive a `ProducerTransaction` instance with the supplied variadic arguments
+// and the response error if present
+func (w *Producer) MultiPublishAsyncWithContext(ctx context.Context, topic string, body [][]byte, doneChan chan *ProducerTransaction,
 	args ...interface{}) error {
 	cmd, err := MultiPublish(topic, body)
 	if err != nil {
 		return err
 	}
-	return w.sendCommandAsync(cmd, doneChan, args)
+	return w.sendCommandAsync(ctx, cmd, doneChan, args)
 }
 
-// Publish synchronously publishes a message body to the specified topic, returning
-// an error if publish failed
+// Publish calls [Producer.PublishWithContext] with [context.Background].
+//
+// Deprecated: use [Producer.PublishWithContext].
+//
+//go:fix inline
 func (w *Producer) Publish(topic string, body []byte) error {
-	return w.sendCommand(Publish(topic, body))
+	return w.PublishWithContext(context.Background(), topic, body)
 }
 
-// MultiPublish synchronously publishes a slice of message bodies to the specified topic, returning
+// PublishWithContext synchronously publishes a message body to the specified topic, returning
 // an error if publish failed
+func (w *Producer) PublishWithContext(ctx context.Context, topic string, body []byte) error {
+	return w.sendCommand(ctx, Publish(topic, body))
+}
+
+// MultiPublish calls [Producer.MultiPublishWithContext] with [context.Background].
+//
+// Deprecated: use [Producer.MultiPublishWithContext].
+//
+//go:fix inline
 func (w *Producer) MultiPublish(topic string, body [][]byte) error {
+	return w.MultiPublishWithContext(context.Background(), topic, body)
+}
+
+// MultiPublishWithContext synchronously publishes a slice of message bodies to the specified topic, returning
+// an error if publish failed
+func (w *Producer) MultiPublishWithContext(ctx context.Context, topic string, body [][]byte) error {
 	cmd, err := MultiPublish(topic, body)
 	if err != nil {
 		return err
 	}
-	return w.sendCommand(cmd)
+	return w.sendCommand(ctx, cmd)
 }
 
-// DeferredPublish synchronously publishes a message body to the specified topic
+// DeferredPublish calls [Producer.DeferredPublishWithContext] with [context.Background].
+//
+// Deprecated: use [Producer.DeferredPublishWithContext].
+//
+//go:fix inline
+func (w *Producer) DeferredPublish(topic string, delay time.Duration, body []byte) error {
+	return w.DeferredPublishWithContext(context.Background(), topic, delay, body)
+}
+
+// DeferredPublishWithContext synchronously publishes a message body to the specified topic
 // where the message will queue at the channel level until the timeout expires, returning
 // an error if publish failed
-func (w *Producer) DeferredPublish(topic string, delay time.Duration, body []byte) error {
-	return w.sendCommand(DeferredPublish(topic, delay, body))
+func (w *Producer) DeferredPublishWithContext(ctx context.Context, topic string, delay time.Duration, body []byte) error {
+	return w.sendCommand(ctx, DeferredPublish(topic, delay, body))
 }
 
-// DeferredPublishAsync publishes a message body to the specified topic
+// DeferredPublishAsync calls [Producer.DeferredPublishAsyncWithContext] with [context.Background].
+//
+// Deprecated: use [Producer.DeferredPublishAsyncWithContext].
+//
+//go:fix inline
+func (w *Producer) DeferredPublishAsync(topic string, delay time.Duration, body []byte,
+	doneChan chan *ProducerTransaction, args ...interface{}) error {
+	return w.DeferredPublishAsyncWithContext(context.Background(), topic, delay, body, doneChan, args...)
+}
+
+// DeferredPublishAsyncWithContext publishes a message body to the specified topic
 // where the message will queue at the channel level until the timeout expires
 // but does not wait for the response from `nsqd`.
 //
@@ -257,46 +344,85 @@ func (w *Producer) DeferredPublish(topic string, delay time.Duration, body []byt
 // the supplied `doneChan` (if specified)
 // will receive a `ProducerTransaction` instance with the supplied variadic arguments
 // and the response error if present
-func (w *Producer) DeferredPublishAsync(topic string, delay time.Duration, body []byte,
+func (w *Producer) DeferredPublishAsyncWithContext(ctx context.Context, topic string, delay time.Duration, body []byte,
 	doneChan chan *ProducerTransaction, args ...interface{}) error {
-	return w.sendCommandAsync(DeferredPublish(topic, delay, body), doneChan, args)
+	return w.sendCommandAsync(ctx, DeferredPublish(topic, delay, body), doneChan, args)
 }
 
-func (w *Producer) sendCommand(cmd *Command) error {
-	doneChan := make(chan *ProducerTransaction)
-	err := w.sendCommandAsync(cmd, doneChan, nil)
-	if err != nil {
-		close(doneChan)
+func (w *Producer) sendCommand(ctx context.Context, cmd *Command) error {
+	t := &ProducerTransaction{
+		cmd: cmd,
+		// buffered so that the router is not blocked if we stop waiting
+		doneChan: make(chan *ProducerTransaction, 1),
+	}
+	if ctx.Done() != nil {
+		t.written = make(chan struct{})
+	}
+
+	if err := w.send(ctx, t); err != nil {
 		return err
 	}
-	t := <-doneChan
-	return t.Error
+
+	select {
+	case <-t.doneChan:
+		return t.Error
+	case <-ctx.Done():
+	}
+
+	// cmd refers to the caller's message body, so do not return while it may
+	// still be being written
+	select {
+	case <-t.written:
+	case <-t.doneChan:
+		return t.Error
+	}
+
+	// prefer a response that has already arrived
+	select {
+	case <-t.doneChan:
+		return t.Error
+	default:
+		return ctx.Err()
+	}
 }
 
-func (w *Producer) sendCommandAsync(cmd *Command, doneChan chan *ProducerTransaction,
+func (w *Producer) sendCommandAsync(ctx context.Context, cmd *Command, doneChan chan *ProducerTransaction,
 	args []interface{}) error {
+	return w.send(ctx, &ProducerTransaction{
+		cmd:      cmd,
+		doneChan: doneChan,
+		Args:     args,
+	})
+}
+
+// send connects if necessary and hands t to the router
+func (w *Producer) send(ctx context.Context, t *ProducerTransaction) error {
 	// keep track of how many outstanding producers we're dealing with
 	// in order to later ensure that we clean them all up...
 	atomic.AddInt32(&w.concurrentProducers, 1)
 	defer atomic.AddInt32(&w.concurrentProducers, -1)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if atomic.LoadInt32(&w.state) != StateConnected {
-		err := w.connect(context.Background())
+		err := w.connect(ctx)
 		if err != nil {
 			return err
 		}
-	}
-
-	t := &ProducerTransaction{
-		cmd:      cmd,
-		doneChan: doneChan,
-		Args:     args,
+		// select picks at random when the router and ctx are both ready
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 
 	select {
 	case w.transactionChan <- t:
 	case <-w.exitChan:
 		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
 	return nil
@@ -374,7 +500,7 @@ func (w *Producer) dial(ctx context.Context) error {
 		w.conn.SetLoggerForLevel(w.logger[index], LogLevel(index), format)
 	}
 
-	_, err := w.conn.connect(ctx)
+	_, err := w.conn.ConnectWithContext(ctx)
 	if err != nil {
 		w.conn.Close()
 		w.log(LogLevelError, event("error connecting to nsqd", "nsqd", w.addr, "error", err), "(%s) error connecting to nsqd - %s", w.addr, err)
@@ -406,7 +532,11 @@ func (w *Producer) router() {
 		select {
 		case t := <-w.transactionChan:
 			w.transactions = append(w.transactions, t)
-			err := w.conn.WriteCommand(t.cmd)
+			// the connection is shared, so the write is not bound to one caller's ctx
+			err := w.conn.WriteCommandWithContext(context.Background(), t.cmd)
+			if t.written != nil {
+				close(t.written)
+			}
 			if err != nil {
 				w.log(LogLevelError, event("error sending command", "nsqd", w.conn.String(),
 					"topic", string(t.cmd.Params[0]),
