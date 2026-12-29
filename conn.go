@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/flate"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -188,12 +189,18 @@ func (c *Conn) getLogLevel() LogLevel {
 // Connect dials and bootstraps the nsqd connection
 // (including IDENTIFY) and returns the IdentifyResponse
 func (c *Conn) Connect() (*IdentifyResponse, error) {
+	return c.connect(context.Background())
+}
+
+// connect is Connect, abandoning the attempt if ctx is done before the
+// connection is established. ctx has no effect on the connection after that.
+func (c *Conn) connect(ctx context.Context) (resp *IdentifyResponse, err error) {
 	dialer := &net.Dialer{
 		LocalAddr: c.config.LocalAddr,
 		Timeout:   c.config.DialTimeout,
 	}
 
-	conn, err := dialer.Dial("tcp", c.addr)
+	conn, err := dialer.DialContext(ctx, "tcp", c.addr)
 	if err != nil {
 		return nil, err
 	}
@@ -211,13 +218,22 @@ func (c *Conn) Connect() (*IdentifyResponse, error) {
 		}
 	}()
 
+	// closing the socket unblocks any read or write pending in the handshake
+	stopAbort := context.AfterFunc(ctx, func() { conn.Close() })
+	defer func() {
+		stopAbort()
+		if err != nil && ctx.Err() != nil {
+			err = fmt.Errorf("[%s] connect abandoned - %w", c.addr, ctx.Err())
+		}
+	}()
+
 	_, err = c.Write(MagicV2)
 	if err != nil {
 		c.Close()
 		return nil, fmt.Errorf("[%s] failed to write magic - %s", c.addr, err)
 	}
 
-	resp, err := c.identify()
+	resp, err = c.identify()
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +248,11 @@ func (c *Conn) Connect() (*IdentifyResponse, error) {
 			c.log(LogLevelError, event("auth failed", "error", err), "Auth Failed %s", err)
 			return nil, err
 		}
+	}
+
+	// false means that the socket is being closed
+	if !stopAbort() {
+		return nil, ctx.Err()
 	}
 
 	c.wg.Add(2)
