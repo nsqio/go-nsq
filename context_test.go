@@ -20,7 +20,7 @@ func TestProducerContextAlreadyDone(t *testing.T) {
 	defer w.Stop()
 	w.newConn = func() producerConn {
 		t.Error("connect attempted")
-		return &timeoutConn{}
+		return newMockProducerConn(&producerConnDelegate{w})
 	}
 	p := &ProducerPool{Producers: []*Producer{w}}
 
@@ -125,6 +125,38 @@ func TestConnWriteCommandWithContext(t *testing.T) {
 	}
 	if err := <-delegate.errs; !errors.Is(err, context.Canceled) {
 		t.Errorf("IO error %v, want %v", err, context.Canceled)
+	}
+}
+
+// lateContext becomes done after its first Err call, standing in for one that is
+// cancelled between waiting to write and writing.
+type lateContext struct {
+	context.Context
+	calls int
+}
+
+func (c *lateContext) Err() error {
+	c.calls++
+	if c.calls == 1 {
+		return nil
+	}
+	return context.Canceled
+}
+
+func TestConnContextDoneBeforeWrite(t *testing.T) {
+	c, delegate := stalledConn(t)
+
+	ctx := &lateContext{Context: context.Background()}
+	if err := c.WriteCommandWithContext(ctx, Nop()); err != context.Canceled {
+		t.Errorf("got %v, want %v", err, context.Canceled)
+	}
+	select {
+	case err := <-delegate.errs:
+		t.Errorf("unexpected IO error %v", err)
+	default:
+	}
+	if err := c.WriteCommandWithContext(context.Background(), Nop()); err != nil {
+		t.Errorf("connection is unusable: %v", err)
 	}
 }
 

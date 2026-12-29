@@ -295,7 +295,8 @@ func TestProducerPublishAfterDropBeforeConnectResult(t *testing.T) {
 type gatedConn struct {
 	slowConn
 	gate    chan struct{} // if set, each write waits for a value
-	written []string      // topics, guarded by mtx
+	err     error         // returned by each write
+	written []string      // topics, or names of commands without one; guarded by mtx
 	mtx     sync.Mutex
 }
 
@@ -305,8 +306,12 @@ func (c *gatedConn) WriteCommandWithContext(_ context.Context, cmd *Command) err
 	}
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
-	c.written = append(c.written, string(cmd.Params[0]))
-	return nil
+	name := string(cmd.Name)
+	if len(cmd.Params) > 0 {
+		name = string(cmd.Params[0])
+	}
+	c.written = append(c.written, name)
+	return c.err
 }
 
 func (c *gatedConn) topics() []string {
@@ -453,6 +458,73 @@ func TestProducerAsyncContextCanceledAfterReturn(t *testing.T) {
 		w.onConnResponse(nil, []byte("OK"))
 		if r := <-responses; r.Error != nil {
 			t.Error(r.Error)
+		}
+		w.onConnClose(nil)
+	})
+}
+
+// Giving up on a Ping must not disturb the write it is waiting on, or the
+// publishes sharing the connection.
+func TestProducerPingContextDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &gatedConn{gate: make(chan struct{})}
+		w := newGatedProducer(t, conn)
+		defer w.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		start := time.Now()
+		if err := w.PingWithContext(ctx); err != context.DeadlineExceeded {
+			t.Errorf("got %v, want %v", err, context.DeadlineExceeded)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Errorf("gave up after %s, want %s", elapsed, time.Second)
+		}
+
+		next := publish(context.Background(), w, "topic")
+		conn.gate <- struct{}{} // the abandoned NOP
+		conn.gate <- struct{}{}
+		synctest.Wait()
+		// a NOP has no response, so this one belongs to the publish
+		w.onConnResponse(nil, []byte("OK"))
+		if err := <-next; err != nil {
+			t.Error(err)
+		}
+		w.onConnClose(nil)
+	})
+}
+
+func TestProducerPingWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &gatedConn{err: errors.New("write failed")}
+		w := newGatedProducer(t, conn)
+		defer w.Stop()
+
+		if err := w.PingWithContext(context.Background()); err != conn.err {
+			t.Errorf("got %v, want %v", err, conn.err)
+		}
+		w.onConnClose(nil)
+	})
+}
+
+// A publish can wait indefinitely for its response, so it must not keep the
+// message body alive once written.
+func TestProducerReleasesWrittenCommand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newGatedProducer(t, &gatedConn{})
+		defer w.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := <-publish(ctx, w, "topic"); err != context.DeadlineExceeded {
+			t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+		}
+		synctest.Wait()
+		if n := len(w.transactions); n != 1 {
+			t.Fatalf("%d transactions queued, want 1", n)
+		}
+		if w.transactions[0].cmd != nil {
+			t.Error("command is still referenced")
 		}
 		w.onConnClose(nil)
 	})

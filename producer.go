@@ -29,18 +29,31 @@ type producerConn interface {
 // # Contexts
 //
 // A method that takes a context returns ctx.Err(), having sent nothing, if ctx
-// is done before the command is handed to the connection. That includes time
-// spent waiting to connect; a connect attempt is shared between callers and
-// carries on for the others.
+// is already done, or becomes done while waiting to hand the command to the
+// connection. That includes time spent waiting to connect; a connect attempt is
+// shared between callers and carries on for the others. Cancellation at the same
+// moment as the handoff can go either way.
 //
 // A synchronous publish also returns ctx.Err() if ctx is done while waiting for
 // the response. The command has been sent at that point, so `nsqd` may still
 // accept the message. The connection, and other publishes on it, are unaffected.
-// A command being written is not interrupted, so the return can be delayed by up
-// to Config.WriteTimeout.
+// A command being written is not interrupted, and a synchronous publish does not
+// return until its own write has finished. Config.WriteTimeout applies to each
+// network write rather than to that wait as a whole, which can also include a
+// write that was already in progress, so the return can be later than ctx's
+// deadline by more than WriteTimeout.
 //
 // An async publish uses ctx only until it returns. Cancelling ctx afterwards has
 // no effect on the publish or on what is sent to `doneChan`.
+//
+// Cancelling a publish can lose a message. If it should outlive the request that
+// triggered it, do not pass the request's context directly; detach it and set a
+// timeout instead:
+//
+//	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
+//	defer cancel()
+//
+// An error matching ctx.Err() does not mean that the message was not delivered.
 type Producer struct {
 	id     int64
 	addr   string
@@ -72,11 +85,12 @@ type Producer struct {
 // to retrieve metadata about the command after the
 // response is received.
 type ProducerTransaction struct {
-	cmd      *Command
-	doneChan chan *ProducerTransaction
-	written  chan struct{} // if set, closed once cmd has been written
-	Error    error         // the error (or nil) of the publish command
-	Args     []interface{} // the slice of variadic arguments passed to the async publish method
+	cmd        *Command // nil once written
+	noResponse bool     // nsqd does not reply to cmd, so writing it finishes it
+	doneChan   chan *ProducerTransaction
+	written    chan struct{} // if set, closed once cmd has been written
+	Error      error         // the error (or nil) of the publish command
+	Args       []interface{} // the slice of variadic arguments passed to the async publish method
 }
 
 func (t *ProducerTransaction) finish() {
@@ -139,18 +153,24 @@ func (w *Producer) Ping() error {
 // configured correctly, rather than relying on the lazy "connect on Publish"
 // behavior of a Producer.
 func (w *Producer) PingWithContext(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	// sent by way of the router, so that giving up does not interrupt a write on
+	// the shared connection
+	t := &ProducerTransaction{
+		cmd:        Nop(),
+		noResponse: true,
+		doneChan:   make(chan *ProducerTransaction, 1),
+	}
+
+	if err := w.send(ctx, t); err != nil {
 		return err
 	}
 
-	if atomic.LoadInt32(&w.state) != StateConnected {
-		err := w.connect(ctx)
-		if err != nil {
-			return err
-		}
+	select {
+	case <-t.doneChan:
+		return t.Error
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-
-	return w.conn.WriteCommandWithContext(ctx, Nop())
 }
 
 // SetLogger assigns the logger to use as well as a level
@@ -536,18 +556,7 @@ func (w *Producer) router() {
 	for {
 		select {
 		case t := <-w.transactionChan:
-			w.transactions = append(w.transactions, t)
-			// the connection is shared, so the write is not bound to one caller's ctx
-			err := w.conn.WriteCommandWithContext(context.Background(), t.cmd)
-			if t.written != nil {
-				close(t.written)
-			}
-			if err != nil {
-				w.log(LogLevelError, event("error sending command", "nsqd", w.conn.String(),
-					"topic", string(t.cmd.Params[0]),
-					"command", string(t.cmd.Name), "error", err), "(%s) sending command - %s", w.conn.String(), err)
-				w.close()
-			}
+			w.write(t)
 		case data := <-w.responseChan:
 			w.popTransaction(FrameTypeResponse, data)
 		case data := <-w.errorChan:
@@ -563,6 +572,36 @@ exit:
 	w.transactionCleanup()
 	w.wg.Done()
 	w.log(LogLevelInfo, event("exiting router", "nsqd", w.conn.String()), "(%s) exiting router", w.conn.String())
+}
+
+// write sends t's command. It must only be called by the router.
+func (w *Producer) write(t *ProducerTransaction) {
+	if !t.noResponse {
+		w.transactions = append(w.transactions, t)
+	}
+
+	// the connection is shared, so the write is not bound to one caller's ctx
+	err := w.conn.WriteCommandWithContext(context.Background(), t.cmd)
+	if err != nil {
+		var topic string
+		if len(t.cmd.Params) > 0 {
+			topic = string(t.cmd.Params[0])
+		}
+		w.log(LogLevelError, event("error sending command", "nsqd", w.conn.String(),
+			"topic", topic,
+			"command", string(t.cmd.Name), "error", err), "(%s) sending command - %s", w.conn.String(), err)
+		w.close()
+	}
+
+	// a response can be awaited indefinitely, so do not hold on to the body
+	t.cmd = nil
+	if t.written != nil {
+		close(t.written)
+	}
+	if t.noResponse {
+		t.Error = err
+		t.finish()
+	}
 }
 
 func (w *Producer) popTransaction(frameType int32, data []byte) {
