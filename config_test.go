@@ -131,6 +131,8 @@ func TestConfigSetRejectsOverflowingValues(t *testing.T) {
 		{"max_attempts", 65537},
 		{"sample_rate", int64(4294967297)},
 		{"max_msg_size", "4294967297"},
+		{"output_buffer_size", ^uint64(0)},
+		{"output_buffer_size", uint64(1) << 63},
 	} {
 		c := NewConfig()
 		if err := c.Set(tc.option, tc.value); err == nil {
