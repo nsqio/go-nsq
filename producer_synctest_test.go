@@ -146,9 +146,21 @@ func TestProducerConnectContextDone(t *testing.T) {
 	})
 }
 
-// A caller that arrives after an attempt has released guard must not join it,
-// as the connection it made may be gone and nothing would take the command.
-func TestProducerConnectForgetsFinishedAttempt(t *testing.T) {
+// replyConn is a slowConn that has nsqd accept each published message.
+type replyConn struct {
+	slowConn
+	w *Producer
+}
+
+func (c *replyConn) WriteCommand(*Command) error {
+	go c.w.onConnResponse(nil, []byte("OK"))
+	return nil
+}
+
+// A connection made by a Ping can drop, and be cleaned up, before the result of
+// the attempt is delivered. A Publish made then must not be handed that result,
+// as there is no longer a router to take its message.
+func TestProducerPublishAfterDropBeforeConnectResult(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := NewConfig()
 		config.Logger = nullLogger
@@ -157,32 +169,49 @@ func TestProducerConnectForgetsFinishedAttempt(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer w.Stop()
-		w.newConn = func() producerConn { return &slowConn{} }
 
-		// stand in for an attempt that has not yet delivered its result
-		release := make(chan struct{})
-		defer close(release)
-		w.connectGroup.DoChan("connect", func() (interface{}, error) {
-			<-release
-			return nil, nil
-		})
-		if err := w.dial(context.Background()); err != nil {
-			t.Fatal(err)
+		dials := 0 // guarded by w.guard
+		w.newConn = func() producerConn {
+			dials++
+			return &replyConn{w: w}
 		}
-		w.close()
+
+		// the attempt a Ping would make, held between dialing and delivering
+		// its result
+		deliver := make(chan struct{})
+		ping := w.connectGroup.DoChan("connect", func() (interface{}, error) {
+			err := w.dial(context.Background())
+			<-deliver
+			return nil, err
+		})
+		synctest.Wait()
+
+		// the connection drops and the router finishes cleaning up
+		w.onConnIOError(nil, errors.New("connection reset"))
 		w.onConnClose(nil)
-		synctest.Wait() // router cleanup
+		synctest.Wait()
 		if state := atomic.LoadInt32(&w.state); state != StateInit {
 			t.Fatalf("state is %d, want StateInit", state)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		if err := w.connect(ctx); err != nil {
-			t.Fatalf("expected a new attempt, got %v", err)
+		published := make(chan error, 1)
+		go func() { published <- w.Publish("write_test", []byte("test")) }()
+		synctest.Wait()
+		close(deliver)
+		if r := <-ping; r.Err != nil {
+			t.Fatalf("expected the first attempt to succeed, got %v", r.Err)
 		}
-		if state := atomic.LoadInt32(&w.state); state != StateConnected {
-			t.Errorf("state is %d, want StateConnected", state)
+
+		select {
+		case err := <-published:
+			if err != nil {
+				t.Errorf("publish failed: %v", err)
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("publish is blocked with no router to take its message")
+		}
+		if dials != 2 {
+			t.Errorf("dialed %d times, want 2", dials)
 		}
 	})
 }
