@@ -1,0 +1,217 @@
+//go:build go1.25
+
+// synctest requires synchronous timer channels, which the go.mod version would
+// otherwise turn off before Go 1.27.
+//go:debug asynctimerchan=0
+
+package nsq
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// timeoutConn is a producerConn that fails to connect after a timeout.
+type timeoutConn struct {
+	producerConn // any other method is unexpected
+	timeout      time.Duration
+}
+
+func (c *timeoutConn) SetLoggerLevel(LogLevel)                    {}
+func (c *timeoutConn) SetLoggerForLevel(logger, LogLevel, string) {}
+func (c *timeoutConn) Close() error                               { return nil }
+
+func (c *timeoutConn) connect(context.Context) (*IdentifyResponse, error) {
+	time.Sleep(c.timeout)
+	return nil, errors.New("connect timeout")
+}
+
+// NOTE: callers that do not share the attempt block on a mutex, which stops
+// the synctest clock, so a regression here shows up as a test timeout.
+func TestProducerConnectSharesInFlightAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		const publishes = 4
+
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer("127.0.0.1:4150", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+
+		dials := 0 // guarded by w.guard
+		w.newConn = func() producerConn {
+			dials++
+			return &timeoutConn{timeout: timeout}
+		}
+
+		start := time.Now()
+		errs := make([]error, publishes)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = w.Publish("write_test", []byte("test"))
+			}()
+		}
+		wg.Wait()
+
+		if elapsed := time.Since(start); elapsed != timeout {
+			t.Errorf("publishes took %s, want %s", elapsed, timeout)
+		}
+		if dials != 1 {
+			t.Errorf("dialed %d times, want 1", dials)
+		}
+		for _, err := range errs {
+			if err == nil || err != errs[0] {
+				t.Errorf("got error %v, want the shared %v", err, errs[0])
+			}
+		}
+
+		// a call made after the attempt has finished tries again
+		if err := w.Publish("write_test", []byte("test")); err == nil {
+			t.Error("expected publish to fail")
+		}
+		if dials != 2 {
+			t.Errorf("dialed %d times, want 2", dials)
+		}
+	})
+}
+
+// slowConn is a producerConn that connects successfully after a delay.
+type slowConn struct {
+	timeoutConn
+}
+
+func (c *slowConn) String() string { return "slow" }
+
+func (c *slowConn) connect(ctx context.Context) (*IdentifyResponse, error) {
+	select {
+	case <-time.After(c.timeout):
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *slowConn) WriteCommand(*Command) error { return nil }
+
+func TestProducerConnectContextDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = time.Second
+		const patience = 100 * time.Millisecond
+
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer("127.0.0.1:4150", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+
+		dials := 0 // guarded by w.guard
+		w.newConn = func() producerConn {
+			dials++
+			return &slowConn{timeoutConn{timeout: delay}}
+		}
+
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), patience)
+		defer cancel()
+		if err := w.connect(ctx); err != context.DeadlineExceeded {
+			t.Errorf("got %v, want %v", err, context.DeadlineExceeded)
+		}
+		if elapsed := time.Since(start); elapsed != patience {
+			t.Errorf("gave up after %s, want %s", elapsed, patience)
+		}
+
+		// the attempt outlives the caller that started it
+		if err := w.Ping(); err != nil {
+			t.Errorf("expected the attempt to succeed, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != delay {
+			t.Errorf("connected after %s, want %s", elapsed, delay)
+		}
+		if dials != 1 {
+			t.Errorf("dialed %d times, want 1", dials)
+		}
+	})
+}
+
+// replyConn is a slowConn that has nsqd accept each published message.
+type replyConn struct {
+	slowConn
+	w *Producer
+}
+
+func (c *replyConn) WriteCommand(*Command) error {
+	go c.w.onConnResponse(nil, []byte("OK"))
+	return nil
+}
+
+// A connection made by a Ping can drop, and be cleaned up, before the result of
+// the attempt is delivered. A Publish made then must not be handed that result,
+// as there is no longer a router to take its message.
+func TestProducerPublishAfterDropBeforeConnectResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer("127.0.0.1:4150", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+
+		dials := 0 // guarded by w.guard
+		w.newConn = func() producerConn {
+			dials++
+			return &replyConn{w: w}
+		}
+
+		// the attempt a Ping would make, held between dialing and delivering
+		// its result
+		deliver := make(chan struct{})
+		ping := w.connectGroup.DoChan("connect", func() (interface{}, error) {
+			err := w.dial(context.Background())
+			<-deliver
+			return nil, err
+		})
+		synctest.Wait()
+
+		// the connection drops and the router finishes cleaning up
+		w.onConnIOError(nil, errors.New("connection reset"))
+		w.onConnClose(nil)
+		synctest.Wait()
+		if state := atomic.LoadInt32(&w.state); state != StateInit {
+			t.Fatalf("state is %d, want StateInit", state)
+		}
+
+		published := make(chan error, 1)
+		go func() { published <- w.Publish("write_test", []byte("test")) }()
+		synctest.Wait()
+		close(deliver)
+		if r := <-ping; r.Err != nil {
+			t.Fatalf("expected the first attempt to succeed, got %v", r.Err)
+		}
+
+		select {
+		case err := <-published:
+			if err != nil {
+				t.Errorf("publish failed: %v", err)
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("publish is blocked with no router to take its message")
+		}
+		if dials != 2 {
+			t.Errorf("dialed %d times, want 2", dials)
+		}
+	})
+}

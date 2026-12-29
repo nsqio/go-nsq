@@ -1,10 +1,13 @@
 package nsq
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 type producerConn interface {
@@ -12,7 +15,7 @@ type producerConn interface {
 	SetLogger(logger, LogLevel, string)
 	SetLoggerLevel(LogLevel)
 	SetLoggerForLevel(logger, LogLevel, string)
-	Connect() (*IdentifyResponse, error)
+	connect(context.Context) (*IdentifyResponse, error)
 	Close() error
 	WriteCommand(*Command) error
 }
@@ -45,6 +48,8 @@ type Producer struct {
 	exitChan            chan int
 	wg                  sync.WaitGroup
 	guard               sync.Mutex
+	connectGroup        singleflight.Group
+	newConn             func() producerConn // replaced in tests
 }
 
 // ProducerTransaction is returned by the async publish methods
@@ -87,6 +92,9 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 		responseChan:    make(chan []byte),
 		errorChan:       make(chan []byte),
 	}
+	p.newConn = func() producerConn {
+		return NewConn(p.addr, &p.config, &producerConnDelegate{p})
+	}
 
 	// Set default logger for all log levels
 	if config.Logger != nil {
@@ -106,7 +114,7 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 // behavior of a Producer.
 func (w *Producer) Ping() error {
 	if atomic.LoadInt32(&w.state) != StateConnected {
-		err := w.connect()
+		err := w.connect(context.Background())
 		if err != nil {
 			return err
 		}
@@ -273,7 +281,7 @@ func (w *Producer) sendCommandAsync(cmd *Command, doneChan chan *ProducerTransac
 	defer atomic.AddInt32(&w.concurrentProducers, -1)
 
 	if atomic.LoadInt32(&w.state) != StateConnected {
-		err := w.connect()
+		err := w.connect(context.Background())
 		if err != nil {
 			return err
 		}
@@ -294,9 +302,56 @@ func (w *Producer) sendCommandAsync(cmd *Command, doneChan chan *ProducerTransac
 	return nil
 }
 
-func (w *Producer) connect() error {
+// connect establishes the connection to nsqd, if there is not one already.
+//
+// Callers that arrive while an attempt is in flight wait for it and share its
+// result, rather than each making their own attempt in turn.
+//
+// If ctx is done first, connect returns ctx.Err() and the attempt carries on,
+// for the benefit of other and later callers.
+func (w *Producer) connect(ctx context.Context) error {
+	result := w.connectGroup.DoChan("connect", func() (interface{}, error) {
+		// the attempt is shared, so it must not be bound to one caller's cancellation
+		dialCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.connectTimeout())
+		defer cancel()
+		return nil, w.dial(dialCtx)
+	})
+	select {
+	case r := <-result:
+		return r.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// connectTimeout bounds a whole connect attempt: the dial, plus WriteTimeout
+// for each message of the handshake.
+//
+// ReadTimeout is not used as it is sized for the gaps between messages on an
+// established connection.
+func (w *Producer) connectTimeout() time.Duration {
+	messages := 3 // magic, IDENTIFY and its response
+	if w.config.TlsV1 {
+		messages += 2 // TLS handshake and OK
+	}
+	if w.config.Deflate {
+		messages++ // OK
+	}
+	if w.config.Snappy {
+		messages++ // OK
+	}
+	if w.config.AuthSecret != "" {
+		messages += 2 // AUTH and its response
+	}
+	return w.config.DialTimeout + time.Duration(messages)*w.config.WriteTimeout
+}
+
+func (w *Producer) dial(ctx context.Context) error {
 	w.guard.Lock()
 	defer w.guard.Unlock()
+	// Forget the attempt before releasing guard: a later caller must not be handed
+	// this result, as the connection may have dropped by then.
+	defer w.connectGroup.Forget("connect")
 
 	if atomic.LoadInt32(&w.stopFlag) == 1 {
 		return ErrStopped
@@ -312,14 +367,14 @@ func (w *Producer) connect() error {
 
 	w.log(LogLevelInfo, event("connecting to nsqd", "nsqd", w.addr), "(%s) connecting to nsqd", w.addr)
 
-	w.conn = NewConn(w.addr, &w.config, &producerConnDelegate{w})
+	w.conn = w.newConn()
 	w.conn.SetLoggerLevel(w.getLogLevel())
 	format := fmt.Sprintf("%3d (%%s)", w.id)
 	for index := range w.logger {
 		w.conn.SetLoggerForLevel(w.logger[index], LogLevel(index), format)
 	}
 
-	_, err := w.conn.Connect()
+	_, err := w.conn.connect(ctx)
 	if err != nil {
 		w.conn.Close()
 		w.log(LogLevelError, event("error connecting to nsqd", "nsqd", w.addr, "error", err), "(%s) error connecting to nsqd - %s", w.addr, err)

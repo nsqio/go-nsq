@@ -2,6 +2,8 @@ package nsq
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log"
@@ -59,6 +61,98 @@ func TestProducerConnection(t *testing.T) {
 	err = w.Publish("write_test", []byte("fail test"))
 	if err != ErrStopped {
 		t.Fatalf("should not be able to write after Stop()")
+	}
+}
+
+// Stop must wait for an in-flight connect attempt, and then close the
+// connection it established.
+func TestProducerStopDuringConnect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	identifying := make(chan struct{})
+	reply := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.Read(make([]byte, 4)) // magic
+		close(identifying)
+		<-reply
+		binary.Write(conn, binary.BigEndian, []int32{6, FrameTypeResponse})
+		conn.Write([]byte("OK"))
+		io.Copy(io.Discard, conn)
+		close(closed)
+	}()
+
+	config := NewConfig()
+	config.Logger = nullLogger
+	w, err := NewProducer(ln.Addr().String(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pinged := make(chan struct{})
+	go func() {
+		defer close(pinged)
+		w.Ping()
+	}()
+	<-identifying
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		w.Stop()
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a connect attempt was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(reply)
+
+	for _, ch := range []chan struct{}{stopped, pinged, closed} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the producer to shut down")
+		}
+	}
+}
+
+// An nsqd that accepts connections but never responds must not hold up a
+// connect attempt for ReadTimeout.
+func TestProducerConnectIsBounded(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	config := NewConfig()
+	config.Logger = nullLogger
+	config.DialTimeout = 100 * time.Millisecond
+	config.WriteTimeout = 100 * time.Millisecond
+	w, err := NewProducer(ln.Addr().String(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+
+	start := time.Now()
+	err = w.Publish("write_test", []byte("test"))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("connect took %s", elapsed)
 	}
 }
 
@@ -333,7 +427,7 @@ func (m *mockProducerConn) SetLoggerLevel(lvl LogLevel) {}
 
 func (m *mockProducerConn) SetLoggerForLevel(logger logger, level LogLevel, format string) {}
 
-func (m *mockProducerConn) Connect() (*IdentifyResponse, error) {
+func (m *mockProducerConn) connect(context.Context) (*IdentifyResponse, error) {
 	return &IdentifyResponse{}, nil
 }
 
