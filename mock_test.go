@@ -249,9 +249,17 @@ func TestConsumerBackoff(t *testing.T) {
 	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
 	q.AddHandler(&testHandler{})
+	defer func() {
+		q.Stop()
+		select {
+		case <-q.StopChan:
+		case <-time.After(5 * time.Second):
+			t.Error("consumer did not stop")
+		}
+	}()
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
-		t.Fatalf(err.Error())
+		t.Fatal(err.Error())
 	}
 
 	<-n.exitChan
@@ -320,9 +328,17 @@ func TestConsumerRequeueNoBackoff(t *testing.T) {
 	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
 	q.AddHandler(&testHandler{})
+	defer func() {
+		q.Stop()
+		select {
+		case <-q.StopChan:
+		case <-time.After(5 * time.Second):
+			t.Error("consumer did not stop")
+		}
+	}()
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
-		t.Fatalf(err.Error())
+		t.Fatal(err.Error())
 	}
 
 	select {
@@ -390,9 +406,17 @@ func TestConsumerBackoffDisconnect(t *testing.T) {
 	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
 	q.AddHandler(&testHandler{})
+	defer func() {
+		q.Stop()
+		select {
+		case <-q.StopChan:
+		case <-time.After(5 * time.Second):
+			t.Error("consumer did not stop")
+		}
+	}()
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
-		t.Fatalf(err.Error())
+		t.Fatal(err.Error())
 	}
 
 	select {
@@ -496,9 +520,17 @@ func TestConsumerPause(t *testing.T) {
 	config.Logger = newTestLogger(t)
 	q, _ := NewConsumer(topicName, "ch", config)
 	q.AddHandler(&testHandler{})
+	defer func() {
+		q.Stop()
+		select {
+		case <-q.StopChan:
+		case <-time.After(5 * time.Second):
+			t.Error("consumer did not stop")
+		}
+	}()
 	err := q.ConnectToNSQD(n.tcpAddr.String())
 	if err != nil {
-		t.Fatalf(err.Error())
+		t.Fatal(err.Error())
 	}
 
 	timeoutCh := time.After(500 * time.Millisecond)
