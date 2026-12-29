@@ -26,7 +26,7 @@ func (c *timeoutConn) SetLoggerLevel(LogLevel)                    {}
 func (c *timeoutConn) SetLoggerForLevel(logger, LogLevel, string) {}
 func (c *timeoutConn) Close() error                               { return nil }
 
-func (c *timeoutConn) connect(context.Context) (*IdentifyResponse, error) {
+func (c *timeoutConn) ConnectWithContext(context.Context) (*IdentifyResponse, error) {
 	time.Sleep(c.timeout)
 	return nil, errors.New("connect timeout")
 }
@@ -93,7 +93,7 @@ type slowConn struct {
 
 func (c *slowConn) String() string { return "slow" }
 
-func (c *slowConn) connect(ctx context.Context) (*IdentifyResponse, error) {
+func (c *slowConn) ConnectWithContext(ctx context.Context) (*IdentifyResponse, error) {
 	select {
 	case <-time.After(c.timeout):
 		return nil, nil
@@ -102,7 +102,7 @@ func (c *slowConn) connect(ctx context.Context) (*IdentifyResponse, error) {
 	}
 }
 
-func (c *slowConn) WriteCommand(*Command) error { return nil }
+func (c *slowConn) WriteCommandWithContext(context.Context, *Command) error { return nil }
 
 func TestProducerConnectContextDone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -152,7 +152,7 @@ type replyConn struct {
 	w *Producer
 }
 
-func (c *replyConn) WriteCommand(*Command) error {
+func (c *replyConn) WriteCommandWithContext(context.Context, *Command) error {
 	go c.w.onConnResponse(nil, []byte("OK"))
 	return nil
 }
@@ -287,5 +287,173 @@ func TestProducerPublishAfterDropBeforeConnectResult(t *testing.T) {
 		if dials != 2 {
 			t.Errorf("dialed %d times, want 2", dials)
 		}
+	})
+}
+
+// gatedConn is a slowConn where the test controls when writes finish and when
+// nsqd responds.
+type gatedConn struct {
+	slowConn
+	gate    chan struct{} // if set, each write waits for a value
+	written []string      // topics, guarded by mtx
+	mtx     sync.Mutex
+}
+
+func (c *gatedConn) WriteCommandWithContext(_ context.Context, cmd *Command) error {
+	if c.gate != nil {
+		<-c.gate
+	}
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	c.written = append(c.written, string(cmd.Params[0]))
+	return nil
+}
+
+func (c *gatedConn) topics() []string {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	return append([]string(nil), c.written...)
+}
+
+func newGatedProducer(t *testing.T, conn *gatedConn) *Producer {
+	config := NewConfig()
+	config.Logger = nullLogger
+	w, err := NewProducer("127.0.0.1:4150", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.newConn = func() producerConn { return conn }
+	return w
+}
+
+// publish runs a publish in the background, returning the channel its result is sent on.
+func publish(ctx context.Context, w *Producer, topic string) chan error {
+	result := make(chan error, 1)
+	go func() { result <- w.PublishWithContext(ctx, topic, []byte("test")) }()
+	return result
+}
+
+// Giving up on a response must leave the connection usable, and the response
+// that eventually arrives must not be attributed to a later publish.
+func TestProducerContextDoneAwaitingResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &gatedConn{}
+		w := newGatedProducer(t, conn)
+		defer w.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		start := time.Now()
+		if err := <-publish(ctx, w, "abandoned"); err != context.DeadlineExceeded {
+			t.Fatalf("got %v, want %v", err, context.DeadlineExceeded)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Errorf("gave up after %s, want %s", elapsed, time.Second)
+		}
+
+		next := publish(context.Background(), w, "next")
+		synctest.Wait()
+
+		// the response to the abandoned publish
+		w.onConnResponse(nil, []byte("OK"))
+		synctest.Wait()
+		select {
+		case err := <-next:
+			t.Fatalf("finished by the response to an earlier publish: %v", err)
+		default:
+		}
+
+		w.onConnError(nil, []byte("E_PUB_FAILED"))
+		if err := <-next; err != (ErrProtocol{"E_PUB_FAILED"}) {
+			t.Errorf("got %v", err)
+		}
+		if state := atomic.LoadInt32(&w.state); state != StateConnected {
+			t.Errorf("state is %d, want StateConnected", state)
+		}
+		w.onConnClose(nil)
+	})
+}
+
+// A publish abandoned before the router takes it must never be written.
+func TestProducerContextDoneBeforeHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &gatedConn{gate: make(chan struct{})}
+		w := newGatedProducer(t, conn)
+		defer w.Stop()
+
+		responses := make(chan *ProducerTransaction, 1)
+		if err := w.PublishAsyncWithContext(context.Background(), "first", nil, responses); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait() // the router is now blocked writing
+
+		ctx, cancel := context.WithCancel(context.Background())
+		second := publish(ctx, w, "second")
+		synctest.Wait()
+		cancel()
+		if err := <-second; err != context.Canceled {
+			t.Errorf("got %v, want %v", err, context.Canceled)
+		}
+
+		conn.gate <- struct{}{}
+		synctest.Wait()
+		if got := conn.topics(); len(got) != 1 || got[0] != "first" {
+			t.Errorf("wrote %q, want only first", got)
+		}
+		w.onConnResponse(nil, []byte("OK"))
+		if r := <-responses; r.Error != nil {
+			t.Error(r.Error)
+		}
+		w.onConnClose(nil)
+	})
+}
+
+// The body belongs to the caller again once a publish returns, so it must not
+// return while the router is still writing.
+func TestProducerContextDoneDuringWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &gatedConn{gate: make(chan struct{})}
+		w := newGatedProducer(t, conn)
+		defer w.Stop()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		result := publish(ctx, w, "topic")
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("returned %v during the write", err)
+		default:
+		}
+
+		conn.gate <- struct{}{}
+		if err := <-result; err != context.Canceled {
+			t.Errorf("got %v, want %v", err, context.Canceled)
+		}
+		w.onConnClose(nil)
+	})
+}
+
+// Cancelling after an async publish has returned has no effect on it.
+func TestProducerAsyncContextCanceledAfterReturn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &gatedConn{gate: make(chan struct{})}
+		w := newGatedProducer(t, conn)
+		defer w.Stop()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		responses := make(chan *ProducerTransaction, 1)
+		if err := w.PublishAsyncWithContext(ctx, "topic", nil, responses); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		conn.gate <- struct{}{}
+		synctest.Wait()
+		w.onConnResponse(nil, []byte("OK"))
+		if r := <-responses; r.Error != nil {
+			t.Error(r.Error)
+		}
+		w.onConnClose(nil)
 	})
 }

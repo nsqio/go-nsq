@@ -1,6 +1,7 @@
 package nsq
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,9 @@ var (
 // A failed publish is transparently retried against the next producer in the pool.
 // A message can be delivered more than once if a publish fails after `nsqd` has
 // already accepted it.
+//
+// The context passed to a publish bounds the call as a whole, not each attempt.
+// Once it is done no further producers are tried.
 type ProducerPool struct {
 	Producers []*Producer
 
@@ -53,27 +57,29 @@ func NewProducerPool(addrs []string, cfg *Config) (*ProducerPool, error) {
 	return p, nil
 }
 
-// Publish does a round-robin publish. If a publish fails it is retried sequentially
+// PublishWithContext does a round-robin publish. If a publish fails it is retried sequentially
 // against the next producers in the pool, up to MaxAttempts in total.
 // The error from the last attempt is returned.
-func (p *ProducerPool) Publish(topic string, body []byte) error {
-	return p.retry(topic, func(producer *Producer) error {
-		return producer.Publish(topic, body)
+//
+// See [Producer] for how ctx applies to an attempt.
+func (p *ProducerPool) PublishWithContext(ctx context.Context, topic string, body []byte) error {
+	return p.retry(ctx, topic, func(producer *Producer) error {
+		return producer.PublishWithContext(ctx, topic, body)
 	})
 }
 
-// DeferredPublish is Publish where the message will queue at the channel level
-// until the delay expires
-func (p *ProducerPool) DeferredPublish(topic string, delay time.Duration, body []byte) error {
-	return p.retry(topic, func(producer *Producer) error {
-		return producer.DeferredPublish(topic, delay, body)
+// DeferredPublishWithContext is PublishWithContext where the message will queue at the channel
+// level until the delay expires
+func (p *ProducerPool) DeferredPublishWithContext(ctx context.Context, topic string, delay time.Duration, body []byte) error {
+	return p.retry(ctx, topic, func(producer *Producer) error {
+		return producer.DeferredPublishWithContext(ctx, topic, delay, body)
 	})
 }
 
-// MultiPublish is Publish for a slice of message bodies
-func (p *ProducerPool) MultiPublish(topic string, body [][]byte) error {
-	return p.retry(topic, func(producer *Producer) error {
-		return producer.MultiPublish(topic, body)
+// MultiPublishWithContext is PublishWithContext for a slice of message bodies
+func (p *ProducerPool) MultiPublishWithContext(ctx context.Context, topic string, body [][]byte) error {
+	return p.retry(ctx, topic, func(producer *Producer) error {
+		return producer.MultiPublishWithContext(ctx, topic, body)
 	})
 }
 
@@ -103,12 +109,15 @@ func (p *ProducerPool) pick() (start, attempts int) {
 //
 // An invalid topic is rejected up front; no nsqd can accept it, and each one
 // closes the connection when sent it.
-func (p *ProducerPool) retry(topic string, publish func(*Producer) error) error {
+func (p *ProducerPool) retry(ctx context.Context, topic string, publish func(*Producer) error) error {
 	if len(p.Producers) == 0 {
 		return errNoProducers
 	}
 	if !IsValidTopicName(topic) {
 		return errInvalidTopic
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	start, attempts := p.pick()
@@ -118,6 +127,9 @@ func (p *ProducerPool) retry(topic string, publish func(*Producer) error) error 
 		producer := p.Producers[(start+attempt)%len(p.Producers)]
 		if err = publish(producer); err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		producer.log(LogLevelWarning, event("publish error",
 			"nsqd", producer.addr, "topic", topic, "attempt", attempt+1, "error", err),

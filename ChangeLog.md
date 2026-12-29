@@ -5,6 +5,10 @@
  * Go 1.21 or later is now required.
  * `Config.Logger` for structured logging with `log/slog` (defaults to `slog.Default()`)
  * deprecate `SetLogger`, `SetLoggerForLevel` and `SetLoggerLevel`
+ * #360 - `context.Context` support with `WithContext` variants of the `Producer` and `Conn` methods (thanks @Ulminator)
+ * deprecate the `Producer` and `Conn` methods that do not take a context (`go fix` can migrate callers)
+ * #311 - `ProducerPool` to publish to multiple `nsqd` with retries
+ * `Publisher`, `DeferredPublisher` and `MultiPublisher` interfaces
 
 ### 1.1.0 - 2021-10-25
 
