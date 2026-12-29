@@ -85,12 +85,11 @@ type Producer struct {
 // to retrieve metadata about the command after the
 // response is received.
 type ProducerTransaction struct {
-	cmd        *Command // nil once written
-	noResponse bool     // nsqd does not reply to cmd, so writing it finishes it
-	doneChan   chan *ProducerTransaction
-	written    chan struct{} // if set, closed once cmd has been written
-	Error      error         // the error (or nil) of the publish command
-	Args       []interface{} // the slice of variadic arguments passed to the async publish method
+	cmd      *Command // nil once written
+	doneChan chan *ProducerTransaction
+	written  chan struct{} // if set, closed once cmd has been written
+	Error    error         // the error (or nil) of the publish command
+	Args     []interface{} // the slice of variadic arguments passed to the async publish method
 }
 
 func (t *ProducerTransaction) finish() {
@@ -152,22 +151,34 @@ func (w *Producer) Ping() error {
 // This method can be used to verify that a newly-created Producer instance is
 // configured correctly, rather than relying on the lazy "connect on Publish"
 // behavior of a Producer.
+//
+// If ctx is done while the `Nop` command is waiting to be written, or is being
+// written, ctx.Err() is returned and the write is left to finish, so the command
+// may still be sent.
 func (w *Producer) PingWithContext(ctx context.Context) error {
-	// sent by way of the router, so that giving up does not interrupt a write on
-	// the shared connection
-	t := &ProducerTransaction{
-		cmd:        Nop(),
-		noResponse: true,
-		doneChan:   make(chan *ProducerTransaction, 1),
-	}
-
-	if err := w.send(ctx, t); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
+	if atomic.LoadInt32(&w.state) != StateConnected {
+		err := w.connect(ctx)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	// Written directly, as the router can be blocked delivering to a doneChan.
+	// The connection is shared, so the write is not bound to ctx.
+	conn := w.conn
+	result := make(chan error, 1)
+	go func() { result <- conn.WriteCommandWithContext(context.Background(), Nop()) }()
+
 	select {
-	case <-t.doneChan:
-		return t.Error
+	case err := <-result:
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -551,7 +562,20 @@ func (w *Producer) router() {
 	for {
 		select {
 		case t := <-w.transactionChan:
-			w.write(t)
+			w.transactions = append(w.transactions, t)
+			// the connection is shared, so the write is not bound to one caller's ctx
+			err := w.conn.WriteCommandWithContext(context.Background(), t.cmd)
+			if err != nil {
+				w.log(LogLevelError, event("error sending command", "nsqd", w.conn.String(),
+					"topic", string(t.cmd.Params[0]),
+					"command", string(t.cmd.Name), "error", err), "(%s) sending command - %s", w.conn.String(), err)
+				w.close()
+			}
+			// a response can be awaited indefinitely, so do not hold on to the body
+			t.cmd = nil
+			if t.written != nil {
+				close(t.written)
+			}
 		case data := <-w.responseChan:
 			w.popTransaction(FrameTypeResponse, data)
 		case data := <-w.errorChan:
@@ -567,36 +591,6 @@ exit:
 	w.transactionCleanup()
 	w.wg.Done()
 	w.log(LogLevelInfo, event("exiting router", "nsqd", w.conn.String()), "(%s) exiting router", w.conn.String())
-}
-
-// write sends t's command. It must only be called by the router.
-func (w *Producer) write(t *ProducerTransaction) {
-	if !t.noResponse {
-		w.transactions = append(w.transactions, t)
-	}
-
-	// the connection is shared, so the write is not bound to one caller's ctx
-	err := w.conn.WriteCommandWithContext(context.Background(), t.cmd)
-	if err != nil {
-		var topic string
-		if len(t.cmd.Params) > 0 {
-			topic = string(t.cmd.Params[0])
-		}
-		w.log(LogLevelError, event("error sending command", "nsqd", w.conn.String(),
-			"topic", topic,
-			"command", string(t.cmd.Name), "error", err), "(%s) sending command - %s", w.conn.String(), err)
-		w.close()
-	}
-
-	// a response can be awaited indefinitely, so do not hold on to the body
-	t.cmd = nil
-	if t.written != nil {
-		close(t.written)
-	}
-	if t.noResponse {
-		t.Error = err
-		t.finish()
-	}
 }
 
 func (w *Producer) popTransaction(frameType int32, data []byte) {

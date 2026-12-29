@@ -399,10 +399,16 @@ func (c *Conn) writeCommand(ctx context.Context, cmd *Command) (err error) {
 	if ctx.Done() != nil {
 		// closing the socket unblocks a pending write
 		conn := c.conn
-		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		closed := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(closed)
+			conn.Close()
+		})
 		defer func() {
 			// false means that the socket is being closed
 			if !stop() {
+				// do not let the next writer start on a socket yet to be closed
+				<-closed
 				err = fmt.Errorf("write abandoned - %w", ctx.Err())
 			}
 		}()
