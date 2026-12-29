@@ -575,6 +575,21 @@ func coerce(v interface{}, typ reflect.Type) (reflect.Value, error) {
 		v = nil
 		err = fmt.Errorf("invalid type %s", typ.String())
 	}
+	if err == nil {
+		// Reject values that do not fit the destination type instead of
+		// silently truncating them (e.g. max_attempts=65536 becoming 0,
+		// or a negative value wrapping to the maximum).
+		switch typ.String() {
+		case "int", "int16", "int32", "int64":
+			if reflect.New(typ).Elem().OverflowInt(v.(int64)) {
+				err = fmt.Errorf("value %v overflows %s", v, typ.String())
+			}
+		case "uint", "uint16", "uint32", "uint64":
+			if reflect.New(typ).Elem().OverflowUint(v.(uint64)) {
+				err = fmt.Errorf("value %v overflows %s", v, typ.String())
+			}
+		}
+	}
 	return valueTypeCoerce(v, typ), err
 }
 
