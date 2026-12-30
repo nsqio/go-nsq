@@ -300,9 +300,13 @@ type gatedConn struct {
 	mtx     sync.Mutex
 }
 
-func (c *gatedConn) WriteCommandWithContext(_ context.Context, cmd *Command) error {
+func (c *gatedConn) WriteCommandWithContext(ctx context.Context, cmd *Command) error {
 	if c.gate != nil {
-		<-c.gate
+		select {
+		case <-c.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	c.mtx.Lock()
 	defer c.mtx.Unlock()
@@ -482,7 +486,6 @@ func TestProducerPingContextDone(t *testing.T) {
 		}
 
 		next := publish(context.Background(), w, "topic")
-		conn.gate <- struct{}{} // the abandoned NOP
 		conn.gate <- struct{}{}
 		synctest.Wait()
 		// a NOP has no response, so this one belongs to the publish

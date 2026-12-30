@@ -20,6 +20,18 @@ type Command struct {
 	Body   []byte
 }
 
+// clone returns a copy of the Command that shares no memory with it
+func (c *Command) clone() *Command {
+	clone := &Command{
+		Name: bytes.Clone(c.Name),
+		Body: bytes.Clone(c.Body),
+	}
+	for _, p := range c.Params {
+		clone.Params = append(clone.Params, bytes.Clone(p))
+	}
+	return clone
+}
+
 // String returns the name and parameters of the Command
 func (c *Command) String() string {
 	if len(c.Params) > 0 {
