@@ -1,6 +1,7 @@
 package nsq
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -54,8 +55,9 @@ func (d *ioErrorDelegate) OnIOError(_ *Conn, err error) { d.errs <- err }
 func (d *ioErrorDelegate) OnClose(*Conn)                {}
 
 // stalledConn returns a Conn to a server that completes the handshake and then
-// stops reading.
-func stalledConn(t *testing.T) (*Conn, *ioErrorDelegate) {
+// stops reading. If resume is not nil, sending on it a length makes the server
+// read that many bytes and send them back on it.
+func stalledConn(t *testing.T, writeTimeout time.Duration, resume chan []byte) (*Conn, *ioErrorDelegate) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -77,12 +79,18 @@ func stalledConn(t *testing.T) (*Conn, *ioErrorDelegate) {
 		io.CopyN(io.Discard, conn, int64(size))
 		binary.Write(conn, binary.BigEndian, []int32{6, FrameTypeResponse})
 		conn.Write([]byte("OK"))
-		<-done
+		select {
+		case b := <-resume:
+			io.ReadFull(conn, b)
+			resume <- b
+			<-done
+		case <-done:
+		}
 	}()
 
 	config := NewConfig()
 	config.Logger = nullLogger
-	config.WriteTimeout = time.Minute
+	config.WriteTimeout = writeTimeout
 	delegate := &ioErrorDelegate{errs: make(chan error, 4)}
 	c := NewConn(ln.Addr().String(), config, delegate)
 	if _, err := c.ConnectWithContext(context.Background()); err != nil {
@@ -91,22 +99,40 @@ func stalledConn(t *testing.T) (*Conn, *ioErrorDelegate) {
 	return c, delegate
 }
 
-func TestConnWriteCommandWithContext(t *testing.T) {
-	c, delegate := stalledConn(t)
-
-	writeCtx, cancelWrite := context.WithCancel(context.Background())
-	blocked := make(chan error, 1)
-	// far larger than the socket buffers, so the write cannot complete
-	go func() { blocked <- c.WriteCommandWithContext(writeCtx, Publish("topic", make([]byte, 64<<20))) }()
+// blockedWrite starts a write too large to complete against a stalledConn, and
+// returns the channel its result is sent on.
+func blockedWrite(c *Conn, ctx context.Context, body []byte) chan error {
+	result := make(chan error, 1)
+	go func() { result <- c.WriteCommandWithContext(ctx, Publish("topic", body)) }()
 	for len(c.writeSem) == 0 {
 		time.Sleep(time.Millisecond)
 	}
+	return result
+}
 
-	// waiting for another write can be abandoned, without harm to the connection
+// Giving up on a write must neither interrupt it nor close the connection; only
+// WriteTimeout does that.
+func TestConnWriteCommandWithContext(t *testing.T) {
+	c, delegate := stalledConn(t, 2*time.Second, nil)
+
+	writeCtx, cancelWrite := context.WithCancel(context.Background())
+	// far larger than the socket buffers, so the write cannot complete
+	blocked := blockedWrite(c, writeCtx, make([]byte, 64<<20))
+
+	// waiting for another write can be abandoned
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if err := c.WriteCommandWithContext(ctx, Nop()); err != context.DeadlineExceeded {
 		t.Errorf("got %v, want %v", err, context.DeadlineExceeded)
+	}
+
+	// as can the write itself, which carries on
+	cancelWrite()
+	if err := <-blocked; err != context.Canceled {
+		t.Errorf("got %v, want %v", err, context.Canceled)
+	}
+	if len(c.writeSem) != 1 {
+		t.Error("write was interrupted")
 	}
 	select {
 	case err := <-delegate.errs:
@@ -114,17 +140,44 @@ func TestConnWriteCommandWithContext(t *testing.T) {
 	default:
 	}
 
-	cancelWrite()
+	// either the context or the socket deadline can end the write
 	select {
-	case err := <-blocked:
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("got %v, want %v", err, context.Canceled)
+	case err := <-delegate.errs:
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Errorf("IO error %v, want a timeout", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("write was not abandoned")
+	case <-time.After(10 * time.Second):
+		t.Fatal("write was not bounded by WriteTimeout")
 	}
-	if err := <-delegate.errs; !errors.Is(err, context.Canceled) {
-		t.Errorf("IO error %v, want %v", err, context.Canceled)
+
+	// nsqd would read anything sent after a partial command as part of it
+	if err := c.WriteCommandWithContext(context.Background(), Nop()); err == nil {
+		t.Error("wrote after a partial write")
+	}
+}
+
+// The body belongs to the caller again once it gives up, so the write that
+// carries on must not refer to it.
+func TestConnAbandonedWriteCopiesCommand(t *testing.T) {
+	resume := make(chan []byte)
+	c, _ := stalledConn(t, time.Minute, resume)
+
+	body := bytes.Repeat([]byte("a"), 64<<20)
+	ctx, cancel := context.WithCancel(context.Background())
+	blocked := blockedWrite(c, ctx, body)
+	cancel()
+	if err := <-blocked; err != context.Canceled {
+		t.Fatalf("got %v, want %v", err, context.Canceled)
+	}
+	for i := range body {
+		body[i] = 'b'
+	}
+
+	header := len("PUB topic\n") + 4
+	resume <- make([]byte, header+len(body))
+	if got := (<-resume)[header:]; bytes.Count(got, []byte("a")) != len(body) {
+		t.Error("the write used the caller's body after returning")
 	}
 }
 
@@ -144,7 +197,7 @@ func (c *lateContext) Err() error {
 }
 
 func TestConnContextDoneBeforeWrite(t *testing.T) {
-	c, delegate := stalledConn(t)
+	c, delegate := stalledConn(t, time.Minute, nil)
 
 	ctx := &lateContext{Context: context.Background()}
 	if err := c.WriteCommandWithContext(ctx, Nop()); err != context.Canceled {

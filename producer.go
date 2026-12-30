@@ -38,10 +38,9 @@ type producerConn interface {
 // the response. The command has been sent at that point, so `nsqd` may still
 // accept the message. The connection, and other publishes on it, are unaffected.
 // A command being written is not interrupted, and a synchronous publish does not
-// return until its own write has finished. Config.WriteTimeout applies to each
-// network write rather than to that wait as a whole, which can also include a
-// write that was already in progress, so the return can be later than ctx's
-// deadline by more than WriteTimeout.
+// return until its own write has finished. Config.WriteTimeout bounds each write,
+// and that wait can also include a write that was already in progress, so the
+// return can be later than ctx's deadline by more than WriteTimeout.
 //
 // An async publish uses ctx only until it returns. Cancelling ctx afterwards has
 // no effect on the publish or on what is sent to `doneChan`.
@@ -152,9 +151,8 @@ func (w *Producer) Ping() error {
 // configured correctly, rather than relying on the lazy "connect on Publish"
 // behavior of a Producer.
 //
-// If ctx is done while the `Nop` command is waiting to be written, or is being
-// written, ctx.Err() is returned and the write is left to finish, so the command
-// may still be sent.
+// If ctx is done while the `Nop` command is being written, ctx.Err() is returned
+// and the write is left to finish, so the command may still be sent.
 func (w *Producer) PingWithContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -165,23 +163,10 @@ func (w *Producer) PingWithContext(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 	}
 
-	// Written directly, as the router can be blocked delivering to a doneChan.
-	// The connection is shared, so the write is not bound to ctx.
-	conn := w.conn
-	result := make(chan error, 1)
-	go func() { result <- conn.WriteCommandWithContext(context.Background(), Nop()) }()
-
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	// written directly, as the router can be blocked delivering to a doneChan
+	return w.conn.WriteCommandWithContext(ctx, Nop())
 }
 
 // SetLogger assigns the logger to use as well as a level
