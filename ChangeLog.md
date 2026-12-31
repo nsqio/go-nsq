@@ -8,6 +8,8 @@
  * #360 - `context.Context` support with `WithContext` variants of the `Producer` and `Conn` methods (thanks @Ulminator)
  * #311 - `ProducerPool` to publish to multiple `nsqd` with retries
  * `Publisher`, `DeferredPublisher` and `MultiPublisher` interfaces
+ * consumer: flush queued `FIN` and `REQ` together, without blocking handlers (if a connection breaks,
+   more messages that were already finished can be redelivered)
  * consumer: use a state machine for RDY, backoff and stop (see `docs/consumer-state-machine.md`)
    * #326 - fix panic when a connection is made during `Stop`
    * #378/#390 - use all of `MaxInFlight` when it isn't a multiple of the number of connections

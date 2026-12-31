@@ -115,6 +115,10 @@ func blockedWrite(c *Conn, ctx context.Context, body []byte) chan error {
 func TestConnWriteCommandWithContext(t *testing.T) {
 	c, delegate := stalledConn(t, 2*time.Second, nil)
 
+	// the deadline left over from the handshake must not be what ends the
+	// write
+	c.conn.SetWriteDeadline(time.Time{})
+
 	writeCtx, cancelWrite := context.WithCancel(context.Background())
 	// far larger than the socket buffers, so the write cannot complete
 	blocked := blockedWrite(c, writeCtx, make([]byte, 64<<20))
@@ -140,7 +144,6 @@ func TestConnWriteCommandWithContext(t *testing.T) {
 	default:
 	}
 
-	// either the context or the socket deadline can end the write
 	select {
 	case err := <-delegate.errs:
 		var netErr net.Error
@@ -149,6 +152,9 @@ func TestConnWriteCommandWithContext(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("write was not bounded by WriteTimeout")
+	}
+	if err := c.conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("got %v from the socket, want it closed", err)
 	}
 
 	// nsqd would read anything sent after a partial command as part of it

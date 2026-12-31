@@ -60,7 +60,7 @@ Entering `waiting` starts the timer. The level only goes up if the next delay do
   network with that lock.
 - Each connection's `writeLoop` sends its own RDY, so a slow `nsqd` doesn't hold up the others.
 - It sends RDY before the `FIN` or `REQ` that caused it, otherwise `nsqd` could send another message
-  before it sees RDY 0.
+  before it sees RDY 0. Commands that are flushed together stay in that order.
 
 ## Decisions
 
