@@ -123,6 +123,11 @@ type Consumer struct {
 	cancelStop context.CancelFunc
 	// how long Stop waits for handlers
 	stopTimeout time.Duration
+	// done returnTimeout after Stop, from then on we requeue messages that no
+	// handler has started on
+	returnTimeout  time.Duration
+	returnCtx      context.Context
+	returnMessages context.CancelFunc
 
 	// read from this channel to block until consumer is cleanly stopped
 	StopChan chan int
@@ -168,10 +173,12 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 		StopChan: make(chan int),
 		exitChan: make(chan int),
 
-		stopTimeout: 30 * time.Second,
+		stopTimeout:   30 * time.Second,
+		returnTimeout: 25 * time.Second,
 	}
 	r.state = newConsumerState(int64(config.MaxInFlight), config.BackoffStrategy, config.MaxBackoffDuration, r.rng)
 	r.stopCtx, r.cancelStop = context.WithCancel(context.Background())
+	r.returnCtx, r.returnMessages = context.WithCancel(context.Background())
 
 	// Set default logger for all log levels
 	if config.Logger != nil {
@@ -678,7 +685,11 @@ func (r *Consumer) DisconnectFromNSQLookupd(addr string) error {
 
 func (r *Consumer) onConnMessage(c *Conn, msg *Message) {
 	atomic.AddUint64(&r.messagesReceived, 1)
-	r.incomingMessages <- msg
+	select {
+	case r.incomingMessages <- msg:
+	case <-r.returnCtx.Done():
+		msg.RequeueWithoutBackoff(0)
+	}
 }
 
 func (r *Consumer) onConnMessageFinished(c *Conn, msg *Message) {
@@ -874,6 +885,10 @@ func (r *Consumer) redistributeRDY(s *consumerState) effects {
 
 // Stop will initiate a graceful stop of the Consumer (permanent)
 //
+// Handlers have 30 seconds to finish in-flight messages. After 25 seconds, the
+// ones that no handler has started on are requeued so that they don't have to
+// time out.
+//
 // NOTE: receive on StopChan to block until this process completes
 func (r *Consumer) Stop() {
 	r.mtx.RLock()
@@ -890,6 +905,9 @@ func (r *Consumer) Stop() {
 		r.cancelStop()
 		e := s.stop()
 		if !e.closeHandlers {
+			// early enough to finish before we exit
+			time.AfterFunc(r.returnTimeout, r.returnMessages)
+
 			// if this takes too long handlers are blocked on processing
 			// messages, so we can't just close their channel (if any adtl.
 			// messages were pending processing we would cause a panic)
@@ -936,6 +954,11 @@ func (r *Consumer) handlerLoop(handler Handler) {
 		message, ok := <-r.incomingMessages
 		if !ok {
 			goto exit
+		}
+
+		if r.returnCtx.Err() != nil {
+			message.RequeueWithoutBackoff(0)
+			continue
 		}
 
 		if r.shouldFailMessage(message, handler) {

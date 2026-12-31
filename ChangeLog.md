@@ -18,6 +18,8 @@
      until its own are done
    * `BackoffStrategy.Calculate` must not call methods of the `Consumer`
    * `Conn.RDY` can briefly return the old count after `ChangeMaxInFlight`
+   * `Stop` requeues messages that no handler has started on after 25 seconds, instead of letting them
+     time out
    * `Stop` and `DisconnectFromNSQD` cancel connection attempts, `ConnectToNSQD` then returns an error
 
 ### 1.1.0 - 2021-10-25

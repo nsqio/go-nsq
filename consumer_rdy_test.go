@@ -70,7 +70,7 @@ func (n *rdyNSQD) serve(conn net.Conn) {
 		}
 		name, params, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
 		n.mtx.Lock()
-		n.commands = append(n.commands, name)
+		n.commands = append(n.commands, strings.TrimSuffix(line, "\n"))
 		n.mtx.Unlock()
 		switch name {
 		case "IDENTIFY":
@@ -102,7 +102,9 @@ func (n *rdyNSQD) serve(conn net.Conn) {
 		}
 		for inFlight < atomic.LoadInt64(&n.rdy) && atomic.AddInt32(&n.messages, -1) >= 0 {
 			inFlight++
-			conn.Write(framedResponse(FrameTypeMessage, frameMessage(NewMessage(MessageID{'m'}, []byte("x")))))
+			msg := NewMessage(MessageID{'m'}, []byte("x"))
+			msg.Attempts = 1
+			conn.Write(framedResponse(FrameTypeMessage, frameMessage(msg)))
 		}
 	}
 }
@@ -533,6 +535,97 @@ func TestConsumerRDYInOrder(t *testing.T) {
 			}
 		}
 	}
+}
+
+// count returns how many times nsqd received a command
+func (n *rdyNSQD) count(command string) int {
+	n.mtx.Lock()
+	defer n.mtx.Unlock()
+	count := 0
+	for _, c := range n.commands {
+		if c == command {
+			count++
+		}
+	}
+	return count
+}
+
+var (
+	testFinish  = strings.TrimSpace(Finish(MessageID{'m'}).String())
+	testRequeue = strings.TrimSpace(Requeue(MessageID{'m'}, 0).String())
+)
+
+func TestConsumerStopReturnsMessages(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 20
+	n := newRDYNSQD(t, 20)
+	var started int32
+	finish := make(chan struct{})
+	block := HandlerFunc(func(*Message) error {
+		atomic.AddInt32(&started, 1)
+		<-finish
+		return nil
+	})
+	q := newRDYConsumer(t, config, block, n)
+	q.returnTimeout = 50 * time.Millisecond
+	waitFor(t, "all handlers have a message", func() bool { return atomic.LoadInt32(&started) == 5 })
+	q.Stop()
+	waitFor(t, "the others are returned", func() bool { return n.count(testRequeue) == 15 })
+	select {
+	case <-q.StopChan:
+		t.Fatal("did not wait for the handlers")
+	default:
+	}
+	// they can still finish what they started
+	close(finish)
+	stopConsumer(t, q)
+	waitFor(t, "the handlers finish", func() bool { return n.count(testFinish) == 5 })
+	if got := atomic.LoadInt32(&started); got != 5 {
+		t.Fatalf("handlers got %d messages, want 5", got)
+	}
+}
+
+// until then, handlers continue with in-flight messages
+func TestConsumerStopFinishesMessages(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 20
+	n := newRDYNSQD(t, 20)
+	started, finish := make(chan struct{}, 20), make(chan struct{})
+	block := HandlerFunc(func(*Message) error {
+		started <- struct{}{}
+		<-finish
+		return nil
+	})
+	q := newRDYConsumer(t, config, block, n)
+	for i := 0; i < 5; i++ {
+		<-started
+	}
+	q.Stop()
+	close(finish)
+	stopConsumer(t, q)
+	waitFor(t, "all are finished", func() bool { return n.count(testFinish) == 20 })
+	if got := n.count(testRequeue); got != 0 {
+		t.Fatalf("%d messages were returned", got)
+	}
+}
+
+// even if a handler becomes available at the same time
+func TestConsumerReturnsBeforeHandling(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 20
+	n := newRDYNSQD(t, 20)
+	handle := HandlerFunc(func(*Message) error {
+		t.Error("a handler got a message")
+		return nil
+	})
+	q := newRDYConsumer(t, config, handle)
+	q.returnMessages()
+	close(n.identify)
+	if err := q.ConnectToNSQD(n.addr()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "all are returned", func() bool { return n.count(testRequeue) == 20 })
+	stopConsumer(t, q)
 }
 
 // Stop doesn't wait forever for a handler, which can still respond later

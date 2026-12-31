@@ -78,6 +78,18 @@ another connection both can send for a moment.
   can handle more than max-in-flight until they're done. `nsqd` redelivers those messages anyway, and a
   stuck handler would hold up the others.
 
+## Stopping
+
+`Stop` sends `CLS`, and handlers continue with the messages in flight. The consumer has stopped when all
+connections are closed.
+
+- After 25 seconds, we requeue messages that no handler has started on. That's early enough for
+  connections to still close as usual.
+- After 30 seconds, the consumer exits even if handlers aren't done, and `nsqd` redelivers their
+  messages when they time out. We don't requeue those, a handler can still be working on them.
+
+These timeouts aren't part of the state machine, a requeued message is just another response.
+
 ## The model
 
 [Consumer.tla](consumer-model/Consumer.tla) has the same rules, for TLC to try every order of events
