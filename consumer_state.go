@@ -55,6 +55,8 @@ type stateConn struct {
 
 	maxRdy  int64
 	closing bool
+
+	conn *Conn // for the Consumer, unused here
 }
 
 // canReceive returns whether c can have RDY
@@ -82,8 +84,9 @@ type effects struct {
 // consumerState decides the RDY of every connection, backoff, and when a
 // Consumer has stopped. It does no I/O, and starts no goroutines or timers.
 //
-// It's not safe for concurrent use. The caller has to hold a lock, but carry
-// out the returned effects without it because they can block.
+// It's not safe for concurrent use. The caller has to hold a lock, also
+// while it carries out the returned effects so that newer ones can't overtake
+// them (startClose and closeHandlers can wait).
 //
 // NOTE: docs/consumer-model has a model of this, change them together
 type consumerState struct {

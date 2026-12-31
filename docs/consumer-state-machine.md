@@ -1,14 +1,23 @@
 # Consumer state machine
 
-Status: the state machine is in [consumer_state.go](../consumer_state.go), but `Consumer` does
-not use it yet. The [model](consumer-model/Consumer.tla) of it was checked with TLC, see
+Status: built. The state machine is in [consumer_state.go](../consumer_state.go), and `Consumer`
+uses it. The [model](consumer-model/Consumer.tla) of it was checked with TLC, see
 [What was checked](#what-was-checked).
+
+This is a parallel effort to three open pull requests, and contains what they do:
+
+- [#389](https://github.com/nsqio/go-nsq/pull/389) (`context.Context`): its commits are in this
+  branch. `Stop` uses it to give up connection attempts.
+- [#326](https://github.com/nsqio/go-nsq/pull/326) (panic after `Stop`): the state machine refuses
+  connections after `Stop`, and the loops that connect again end at once.
+- [#390](https://github.com/nsqio/go-nsq/pull/390) (remainder of max-in-flight): see
+  [Dividing RDY](#dividing-rdy).
 
 ## Goal
 
 One place decides the RDY of all connections, backoff, and when the consumer has stopped.
-Today the application, each connection's `writeLoop`, `rdyLoop`, and three kinds of timers
-all decide parts of that, each from what it sees at that moment.
+Before, the application, each connection's `writeLoop`, `rdyLoop`, and three kinds of timers
+all decided parts of that, each from what it saw at that moment.
 
 It does not change the exported API, how connections are found, or how a message is handled.
 
@@ -101,9 +110,13 @@ to test with, the next one that opens gets the test.
 - The state machine is a plain struct with one method per event. It has no goroutine, no
   channel, no clock and no I/O. It returns what to do: the RDY of each connection, start a
   timer, send `CLS`, close the channel to the handlers.
-- The consumer calls it with one lock held, and never writes to the network with that lock.
+- `Consumer.updateState` is the only way to change it. It holds one lock while it calls the state
+  machine and hands out the result, so that an older result cannot overtake a newer one. Nothing
+  is written to the network with that lock. A custom `BackoffStrategy` is called with it, so it
+  must not call the `Consumer`.
 - Each connection has a place for the RDY that it should have. A newer one replaces it. Its
-  `writeLoop` sends it. So an nsqd that is slow does not hold up the others.
+  `writeLoop` sends it. So an nsqd that is slow does not hold up the others, and `Conn.RDY` can
+  be the old one for a moment after `ChangeMaxInFlight`.
 - When a message is answered, `writeLoop` first calls the state machine, then sends the RDY of
   its own connection, and then `FIN` or `REQ`. If it sent `FIN` first, nsqd could send another
   message before it sees RDY 0.
@@ -111,18 +124,20 @@ to test with, the next one that opens gets the test.
 A lock instead of an event loop, as in the branch: there each `FIN` waits for the loop, over
 two channels, and the loop must never wait for a connection.
 
-## What would behave differently
+## What behaves differently
 
-| | Today | With this |
+| | Before | Now |
 |---|---|---|
-| `Stop` while connecting | panics: send on closed channel. [#326](https://github.com/nsqio/go-nsq/pull/326) fixes it too | the connection is closed |
+| `Stop` while connecting | panics: send on closed channel | the attempt is given up |
 | `ChangeMaxInFlight(0)` during `testing` | that connection keeps RDY 1 | RDY 0 |
 | a connection closes, but a handler has a message of it | its RDY is lost until the handler is done | the others get it at once |
 | `ChangeMaxInFlight` while backoff starts | rarely, a connection keeps its RDY during backoff | cannot happen |
 | max-in-flight 9, 6 connections | 6 in flight | 9 |
+| a connection fails right after `SUB` | it can stay in the list, and is never connected again | `ConnectToNSQD` returns `ErrClosing` |
 
-All of these were reproduced with master at `b4b5ef0`, except the last one, which is from
-[#378](https://github.com/nsqio/go-nsq/issues/378).
+The first four were reproduced with master at `b4b5ef0`, the fifth is
+[#378](https://github.com/nsqio/go-nsq/issues/378), and the last one is from reading the code.
+All but the fourth and the last one have a test in `consumer_rdy_test.go`.
 
 ## Decided
 

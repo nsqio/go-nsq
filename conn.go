@@ -53,6 +53,7 @@ type Conn struct {
 	messagesInFlight int64
 	maxRdyCount      int64
 	rdyCount         int64
+	nextRdyCount     int64 // see updateRDY
 	lastRdyTimestamp int64
 	lastMsgTimestamp int64
 
@@ -71,6 +72,9 @@ type Conn struct {
 
 	delegate ConnDelegate
 
+	// set by Consumer, guarded by its mtx
+	state *stateConn
+
 	logger   []logger
 	logLvl   LogLevel
 	logFmt   []string
@@ -81,6 +85,7 @@ type Conn struct {
 
 	cmdChan         chan *Command
 	msgResponseChan chan *msgResponse
+	rdyChan         chan struct{} // nextRdyCount changed
 	exitChan        chan int
 	drainReady      chan int
 
@@ -109,6 +114,7 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 
 		cmdChan:         make(chan *Command),
 		msgResponseChan: make(chan *msgResponse),
+		rdyChan:         make(chan struct{}, 1),
 		exitChan:        make(chan int),
 		drainReady:      make(chan int),
 
@@ -306,6 +312,31 @@ func (c *Conn) SetRDY(rdy int64) {
 	if rdy > 0 {
 		atomic.StoreInt64(&c.lastRdyTimestamp, time.Now().UnixNano())
 	}
+}
+
+// updateRDY makes writeLoop send a RDY count, or only the last one if this is
+// called again before that. It does not block.
+func (c *Conn) updateRDY(count int64) {
+	atomic.StoreInt64(&c.nextRdyCount, count)
+	if count > 0 {
+		atomic.StoreInt64(&c.lastRdyTimestamp, time.Now().UnixNano())
+	}
+	select {
+	case c.rdyChan <- struct{}{}:
+	default:
+	}
+}
+
+// sendRDY sends the RDY count of the last updateRDY, if it is a new one. Only
+// writeLoop calls it.
+func (c *Conn) sendRDY() error {
+	count := atomic.LoadInt64(&c.nextRdyCount)
+	if count == c.RDY() || c.IsClosing() {
+		return nil
+	}
+	c.SetRDY(count)
+	c.log(LogLevelDebug, event("sending RDY", "rdy", count), "sending RDY %d", count)
+	return c.WriteCommandWithContext(context.Background(), Ready(int(count)))
 }
 
 // MaxRDY returns the nsqd negotiated maximum
@@ -741,6 +772,13 @@ func (c *Conn) writeLoop() {
 				c.close()
 				continue
 			}
+		case <-c.rdyChan:
+			err := c.sendRDY()
+			if err != nil {
+				c.log(LogLevelError, event("error sending RDY", "error", err), "error sending RDY - %s", err)
+				c.close()
+				continue
+			}
 		case resp := <-c.msgResponseChan:
 			// Decrement this here so it is correct even if we can't respond to nsqd
 			msgsInFlight := atomic.AddInt64(&c.messagesInFlight, -1)
@@ -763,7 +801,12 @@ func (c *Conn) writeLoop() {
 				}
 			}
 
-			err := c.WriteCommandWithContext(context.Background(), resp.cmd)
+			// RDY has to go before FIN or REQ, otherwise nsqd can send another
+			// message first
+			err := c.sendRDY()
+			if err == nil {
+				err = c.WriteCommandWithContext(context.Background(), resp.cmd)
+			}
 			if err != nil {
 				c.log(LogLevelError, event("error sending command", "command", resp.cmd.String(), "error", err),
 					"error sending command %s - %s", resp.cmd, err)

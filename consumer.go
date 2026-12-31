@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -66,13 +65,7 @@ type ConsumerStats struct {
 
 var instCount int64
 
-type backoffSignal int
-
-const (
-	backoffFlag backoffSignal = iota
-	continueFlag
-	resumeFlag
-)
+var errConsumerStopped = errors.New("consumer stopped")
 
 // Consumer is a high-level type to consume from NSQ.
 //
@@ -88,12 +81,11 @@ type Consumer struct {
 	messagesReceived uint64
 	messagesFinished uint64
 	messagesRequeued uint64
-	totalRdyCount    int64
-	backoffDuration  int64
-	backoffCounter   int32
-	maxInFlight      int32
 
 	mtx sync.RWMutex
+
+	// decides RDY, backoff, and when to stop. guarded by mtx, see updateState
+	state *consumerState
 
 	logger   []logger
 	logLvl   LogLevel
@@ -106,17 +98,9 @@ type Consumer struct {
 	channel string
 	config  Config
 
-	rngMtx sync.Mutex
-	rng    *rand.Rand
-
-	needRDYRedistributed int32
-
-	backoffMtx sync.Mutex
+	rng *rand.Rand // guarded by mtx
 
 	incomingMessages chan *Message
-
-	rdyRetryMtx    sync.Mutex
-	rdyRetryTimers map[string]*time.Timer
 
 	pendingConnections map[string]*Conn
 	connections        map[string]*Conn
@@ -131,10 +115,12 @@ type Consumer struct {
 
 	wg              sync.WaitGroup
 	runningHandlers int32
-	stopFlag        int32
 	connectedFlag   int32
-	stopHandler     sync.Once
 	exitHandler     sync.Once
+
+	// done when Stop is called
+	stopCtx    context.Context
+	cancelStop context.CancelFunc
 
 	// read from this channel to block until consumer is cleanly stopped
 	StopChan chan int
@@ -165,13 +151,11 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 		channel: channel,
 		config:  *config,
 
-		logger:      make([]logger, LogLevelMax+1),
-		logLvl:      levelUnset,
-		maxInFlight: int32(config.MaxInFlight),
+		logger: make([]logger, LogLevelMax+1),
+		logLvl: levelUnset,
 
 		incomingMessages: make(chan *Message),
 
-		rdyRetryTimers:     make(map[string]*time.Timer),
 		pendingConnections: make(map[string]*Conn),
 		connections:        make(map[string]*Conn),
 
@@ -182,6 +166,8 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 		StopChan: make(chan int),
 		exitChan: make(chan int),
 	}
+	r.state = newConsumerState(int64(config.MaxInFlight), config.BackoffStrategy, config.MaxBackoffDuration, r.rng)
+	r.stopCtx, r.cancelStop = context.WithCancel(context.Background())
 
 	// Set default logger for all log levels
 	if config.Logger != nil {
@@ -289,42 +275,6 @@ func (r *Consumer) SetBehaviorDelegate(cb interface{}) {
 	r.behaviorDelegate = cb
 }
 
-// perConnMaxInFlight calculates the per-connection max-in-flight count.
-//
-// This may change dynamically based on the number of connections to nsqd the Consumer
-// is responsible for.
-func (r *Consumer) perConnMaxInFlight() int64 {
-	b := float64(r.getMaxInFlight())
-	s := b / float64(len(r.conns()))
-	return int64(math.Min(math.Max(1, s), b))
-}
-
-// maxInFlightForConn distributes the remainder of MaxInFlight across connections.
-// Ordering by address keeps the assignment stable despite randomized map iteration.
-func (r *Consumer) maxInFlightForConn(conn *Conn) int64 {
-	count := r.perConnMaxInFlight()
-	maxInFlight := int(r.getMaxInFlight())
-	r.mtx.RLock()
-	defer r.mtx.RUnlock()
-	n := len(r.connections)
-	if n == 0 || maxInFlight <= n {
-		return count
-	}
-	remainder := maxInFlight % n
-	if remainder > 0 {
-		rank := 0
-		for _, c := range r.connections {
-			if c.String() < conn.String() {
-				rank++
-			}
-		}
-		if rank < remainder {
-			count++
-		}
-	}
-	return count
-}
-
 // IsStarved indicates whether any connections for this consumer are blocked on processing
 // before being able to receive more messages (ie. RDY count of 0 and not exiting)
 func (r *Consumer) IsStarved() bool {
@@ -338,8 +288,10 @@ func (r *Consumer) IsStarved() bool {
 	return false
 }
 
-func (r *Consumer) getMaxInFlight() int32 {
-	return atomic.LoadInt32(&r.maxInFlight)
+func (r *Consumer) getMaxInFlight() int64 {
+	r.mtx.RLock()
+	defer r.mtx.RUnlock()
+	return r.state.maxInFlight
 }
 
 // ChangeMaxInFlight sets a new maximum number of messages this comsumer instance
@@ -349,15 +301,9 @@ func (r *Consumer) getMaxInFlight() int32 {
 //
 // If already connected, it updates the reader RDY state for each connection.
 func (r *Consumer) ChangeMaxInFlight(maxInFlight int) {
-	if r.getMaxInFlight() == int32(maxInFlight) {
-		return
-	}
-
-	atomic.StoreInt32(&r.maxInFlight, int32(maxInFlight))
-
-	for _, c := range r.conns() {
-		r.maybeUpdateRDY(c)
-	}
+	r.updateState(func(s *consumerState) effects {
+		return s.setMaxInFlight(int64(maxInFlight))
+	})
 }
 
 // set lookupd http client
@@ -372,8 +318,8 @@ func (r *Consumer) SetLookupdHttpClient(httpclient *http.Client) {
 //
 // A goroutine is spawned to handle continual polling.
 func (r *Consumer) ConnectToNSQLookupd(addr string) error {
-	if atomic.LoadInt32(&r.stopFlag) == 1 {
-		return errors.New("consumer stopped")
+	if r.stopCtx.Err() != nil {
+		return errConsumerStopped
 	}
 	if atomic.LoadInt32(&r.runningHandlers) == 0 {
 		return errors.New("no handlers")
@@ -444,15 +390,15 @@ func (r *Consumer) ConnectToNSQLookupds(addresses []string) error {
 func (r *Consumer) lookupdLoop() {
 	// add some jitter so that multiple consumers discovering the same topic,
 	// when restarted at the same time, dont all connect at once.
-	r.rngMtx.Lock()
+	r.mtx.Lock()
 	jitter := time.Duration(int64(r.rng.Float64() *
 		r.config.LookupdPollJitter * float64(r.config.LookupdPollInterval)))
-	r.rngMtx.Unlock()
+	r.mtx.Unlock()
 	var ticker *time.Ticker
 
 	select {
 	case <-time.After(jitter):
-	case <-r.exitChan:
+	case <-r.stopCtx.Done():
 		goto exit
 	}
 
@@ -464,7 +410,7 @@ func (r *Consumer) lookupdLoop() {
 			r.queryLookupd()
 		case <-r.lookupdRecheckChan:
 			r.queryLookupd()
-		case <-r.exitChan:
+		case <-r.stopCtx.Done():
 			goto exit
 		}
 	}
@@ -548,6 +494,9 @@ retry:
 	}
 	for _, addr := range nsqdAddrs {
 		err = r.ConnectToNSQD(addr)
+		if r.stopCtx.Err() != nil {
+			return
+		}
 		if err != nil && err != ErrAlreadyConnected {
 			r.log(LogLevelError, event("error connecting to nsqd", "nsqd", addr, "error", err), "(%s) error connecting to nsqd - %s", addr, err)
 			continue
@@ -575,8 +524,8 @@ func (r *Consumer) ConnectToNSQDs(addresses []string) error {
 // automatically.  This method is useful when you want to connect to a single, local,
 // instance.
 func (r *Consumer) ConnectToNSQD(addr string) error {
-	if atomic.LoadInt32(&r.stopFlag) == 1 {
-		return errors.New("consumer stopped")
+	if r.stopCtx.Err() != nil {
+		return errConsumerStopped
 	}
 
 	if atomic.LoadInt32(&r.runningHandlers) == 0 {
@@ -613,14 +562,14 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 		conn.Close()
 	}
 
-	resp, err := conn.ConnectWithContext(context.Background())
+	resp, err := conn.ConnectWithContext(r.stopCtx)
 	if err != nil {
 		cleanupConnection()
 		return err
 	}
 
 	if resp != nil {
-		if resp.MaxRdyCount < int64(r.getMaxInFlight()) {
+		if resp.MaxRdyCount < r.getMaxInFlight() {
 			r.log(LogLevelWarning, event("max RDY count less than consumer max in flight, truncation possible",
 				"nsqd", conn.String(),
 				"max_rdy_count", resp.MaxRdyCount, "max_in_flight", r.getMaxInFlight()),
@@ -637,18 +586,26 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 			conn, r.topic, r.channel, err.Error())
 	}
 
-	r.mtx.Lock()
-	delete(r.pendingConnections, addr)
-	r.connections[addr] = conn
-	r.mtx.Unlock()
-
-	// pre-emptive signal to existing connections to lower their RDY count
-	for _, c := range r.conns() {
-		if c != conn {
-			r.maybeUpdateRDY(c)
+	r.updateState(func(s *consumerState) (e effects) {
+		delete(r.pendingConnections, addr)
+		// it's already running so it could have failed
+		if conn.IsClosing() {
+			err = ErrClosing
+			return effects{}
 		}
+		conn.state, e = s.opened(conn.MaxRDY())
+		if conn.state == nil {
+			err = errConsumerStopped
+			return effects{}
+		}
+		conn.state.conn = conn
+		r.connections[addr] = conn
+		return e
+	})
+	if err != nil {
+		conn.Close()
+		return err
 	}
-	r.maybeUpdateRDY(conn)
 
 	return nil
 }
@@ -665,27 +622,27 @@ func indexOf(n string, h []string) int {
 // DisconnectFromNSQD closes the connection to and removes the specified
 // `nsqd` address from the list
 func (r *Consumer) DisconnectFromNSQD(addr string) error {
-	r.mtx.Lock()
-	defer r.mtx.Unlock()
+	var err error
+	r.updateState(func(s *consumerState) effects {
+		idx := indexOf(addr, r.nsqdTCPAddrs)
+		if idx == -1 {
+			err = ErrNotConnected
+			return effects{}
+		}
 
-	idx := indexOf(addr, r.nsqdTCPAddrs)
-	if idx == -1 {
-		return ErrNotConnected
-	}
+		// slice delete
+		r.nsqdTCPAddrs = append(r.nsqdTCPAddrs[:idx], r.nsqdTCPAddrs[idx+1:]...)
 
-	// slice delete
-	r.nsqdTCPAddrs = append(r.nsqdTCPAddrs[:idx], r.nsqdTCPAddrs[idx+1:]...)
-
-	pendingConn, pendingOk := r.pendingConnections[addr]
-	conn, ok := r.connections[addr]
-
-	if ok {
-		conn.Close()
-	} else if pendingOk {
-		pendingConn.Close()
-	}
-
-	return nil
+		if conn, ok := r.connections[addr]; ok {
+			conn.Close()
+			return s.startedClosing(conn.state)
+		}
+		if conn, ok := r.pendingConnections[addr]; ok {
+			conn.Close()
+		}
+		return effects{}
+	})
+	return err
 }
 
 // DisconnectFromNSQLookupd removes the specified `nsqlookupd` address
@@ -727,15 +684,21 @@ func (r *Consumer) onConnMessageRequeued(c *Conn, msg *Message) {
 }
 
 func (r *Consumer) onConnBackoff(c *Conn) {
-	r.startStopContinueBackoff(c, backoffFlag)
+	r.onAnswer(answerFailure)
 }
 
 func (r *Consumer) onConnContinue(c *Conn) {
-	r.startStopContinueBackoff(c, continueFlag)
+	r.onAnswer(answerNeutral)
 }
 
 func (r *Consumer) onConnResume(c *Conn) {
-	r.startStopContinueBackoff(c, resumeFlag)
+	r.onAnswer(answerSuccess)
+}
+
+func (r *Consumer) onAnswer(kind answerKind) {
+	r.updateState(func(s *consumerState) effects {
+		return s.answered(kind)
+	})
 }
 
 func (r *Consumer) onConnResponse(c *Conn, data []byte) {
@@ -745,7 +708,7 @@ func (r *Consumer) onConnResponse(c *Conn, data []byte) {
 		// we can assume we will not receive any more messages over this channel
 		// (but we can still write back responses)
 		r.log(LogLevelInfo, event("received CLOSE_WAIT from nsqd", "nsqd", c.String()), "(%s) received CLOSE_WAIT from nsqd", c.String())
-		c.Close()
+		r.startClosing(c)
 	}
 }
 
@@ -754,47 +717,37 @@ func (r *Consumer) onConnError(c *Conn, data []byte) {}
 func (r *Consumer) onConnHeartbeat(c *Conn) {}
 
 func (r *Consumer) onConnIOError(c *Conn, err error) {
+	r.startClosing(c)
+}
+
+func (r *Consumer) startClosing(c *Conn) {
+	// before the state change, so that ConnectToNSQD sees it if it hasn't
+	// added c yet
 	c.Close()
+	r.updateState(func(s *consumerState) effects {
+		if c.state == nil {
+			return effects{}
+		}
+		return s.startedClosing(c.state)
+	})
 }
 
 func (r *Consumer) onConnClose(c *Conn) {
-	var hasRDYRetryTimer bool
-
-	// remove this connections RDY count from the consumer's total
-	rdyCount := c.RDY()
-	atomic.AddInt64(&r.totalRdyCount, -rdyCount)
-
-	r.rdyRetryMtx.Lock()
-	if timer, ok := r.rdyRetryTimers[c.String()]; ok {
-		// stop any pending retry of an old RDY update
-		timer.Stop()
-		delete(r.rdyRetryTimers, c.String())
-		hasRDYRetryTimer = true
-	}
-	r.rdyRetryMtx.Unlock()
-
 	r.mtx.Lock()
-	delete(r.connections, c.String())
+	if r.connections[c.String()] == c {
+		delete(r.connections, c.String())
+	}
 	left := len(r.connections)
 	r.mtx.Unlock()
 
 	r.log(LogLevelInfo, event("connections left alive", "connections", left), "there are %d connections left alive", left)
 
-	if (hasRDYRetryTimer || rdyCount > 0) &&
-		(int32(left) == r.getMaxInFlight() || r.inBackoff()) {
-		// we're toggling out of (normal) redistribution cases and this conn
-		// had a RDY count...
-		//
-		// trigger RDY redistribution to make sure this RDY is moved
-		// to a new connection
-		atomic.StoreInt32(&r.needRDYRedistributed, 1)
-	}
+	// this might be the last one, which stops the consumer
+	r.updateState(func(s *consumerState) effects {
+		return s.closed(c.state)
+	})
 
-	// we were the last one (and stopping)
-	if atomic.LoadInt32(&r.stopFlag) == 1 {
-		if left == 0 {
-			r.stopHandlers()
-		}
+	if r.stopCtx.Err() != nil {
 		return
 	}
 
@@ -814,9 +767,10 @@ func (r *Consumer) onConnClose(c *Conn) {
 		go func(addr string) {
 			for {
 				r.log(LogLevelInfo, event("re-connecting to nsqd", "nsqd", addr, "delay", r.config.LookupdPollInterval), "(%s) re-connecting in %s", addr, r.config.LookupdPollInterval)
-				time.Sleep(r.config.LookupdPollInterval)
-				if atomic.LoadInt32(&r.stopFlag) == 1 {
-					break
+				select {
+				case <-time.After(r.config.LookupdPollInterval):
+				case <-r.stopCtx.Done():
+					return
 				}
 				r.mtx.RLock()
 				reconnect := indexOf(addr, r.nsqdTCPAddrs) >= 0
@@ -826,6 +780,9 @@ func (r *Consumer) onConnClose(c *Conn) {
 					return
 				}
 				err := r.ConnectToNSQD(addr)
+				if r.stopCtx.Err() != nil {
+					return
+				}
 				if err != nil && err != ErrAlreadyConnected {
 					r.log(LogLevelError, event("error connecting to nsqd", "nsqd", addr, "error", err), "(%s) error connecting to nsqd - %s", addr, err)
 					continue
@@ -836,129 +793,51 @@ func (r *Consumer) onConnClose(c *Conn) {
 	}
 }
 
-func (r *Consumer) startStopContinueBackoff(conn *Conn, signal backoffSignal) {
-	// prevent many async failures/successes from immediately resulting in
-	// max backoff/normal rate (by ensuring that we dont continually incr/decr
-	// the counter during a backoff period)
-	r.backoffMtx.Lock()
-	defer r.backoffMtx.Unlock()
-	if r.inBackoffTimeout() {
-		return
+// updateState is the only way to change the state. change is called with mtx
+// held and must not block.
+func (r *Consumer) updateState(change func(*consumerState) effects) {
+	r.mtx.Lock()
+	before := r.state.mode
+	e := change(r.state)
+	// NOTE: these don't block, and have to happen in the order of the events
+	for _, c := range e.rdyChanged {
+		c.conn.updateRDY(c.rdy)
 	}
-
-	// update backoff state
-	backoffUpdated := false
-	backoffCounter := atomic.LoadInt32(&r.backoffCounter)
-	switch signal {
-	case resumeFlag:
-		if backoffCounter > 0 {
-			backoffCounter--
-			backoffUpdated = true
-		}
-	case backoffFlag:
-		nextBackoff := r.config.BackoffStrategy.Calculate(int(backoffCounter) + 1)
-		if nextBackoff <= r.config.MaxBackoffDuration {
-			backoffCounter++
-			backoffUpdated = true
-		}
+	if e.startTimer {
+		time.AfterFunc(e.timerDelay, r.onBackoffTimeout)
 	}
-	atomic.StoreInt32(&r.backoffCounter, backoffCounter)
+	mode, level, maxInFlight := r.state.mode, r.state.level, r.state.maxInFlight
+	r.mtx.Unlock()
 
-	if r.backoffCounter == 0 && backoffUpdated {
-		// exit backoff
-		count := r.perConnMaxInFlight()
-		r.log(LogLevelWarning, event("exiting backoff, returning all to RDY", "rdy", count), "exiting backoff, returning all to RDY %d", count)
-		for _, c := range r.conns() {
-			r.updateRDY(c, r.maxInFlightForConn(c))
-		}
-	} else if r.backoffCounter > 0 {
-		// start or continue backoff
-		backoffDuration := r.config.BackoffStrategy.Calculate(int(backoffCounter))
-
-		if backoffDuration > r.config.MaxBackoffDuration {
-			backoffDuration = r.config.MaxBackoffDuration
-		}
-
+	switch {
+	case e.startTimer:
 		r.log(LogLevelWarning, event("backing off, setting all to RDY 0",
-			"delay", backoffDuration, "backoff_level", backoffCounter),
+			"delay", e.timerDelay, "backoff_level", level),
 			"backing off for %s (backoff level %d), setting all to RDY 0",
-			backoffDuration, backoffCounter)
+			e.timerDelay, level)
+	case before == modeTesting && mode == modeFlowing:
+		r.log(LogLevelWarning, event("exiting backoff", "max_in_flight", maxInFlight),
+			"exiting backoff, max in flight %d", maxInFlight)
+	case before == modeWaiting && mode == modeTesting:
+		r.log(LogLevelWarning, event("backoff timeout expired, testing with RDY 1"),
+			"backoff timeout expired, testing with RDY 1")
+	}
+	if e.closeHandlers {
+		// no connections left, and there won't be another one
+		r.log(LogLevelInfo, event("stopping handlers"), "stopping handlers")
+		close(r.incomingMessages)
+	}
 
-		// send RDY 0 immediately (to *all* connections)
-		for _, c := range r.conns() {
-			r.updateRDY(c, 0)
+	for _, c := range e.startClose {
+		err := c.conn.WriteCommandWithContext(context.Background(), StartClose())
+		if err != nil {
+			r.log(LogLevelError, event("error sending CLS", "nsqd", c.conn.String(), "error", err), "(%s) error sending CLS - %s", c.conn.String(), err)
 		}
-
-		r.backoff(backoffDuration)
 	}
 }
 
-func (r *Consumer) backoff(d time.Duration) {
-	atomic.StoreInt64(&r.backoffDuration, d.Nanoseconds())
-	time.AfterFunc(d, r.resume)
-}
-
-func (r *Consumer) resume() {
-	if atomic.LoadInt32(&r.stopFlag) == 1 {
-		atomic.StoreInt64(&r.backoffDuration, 0)
-		return
-	}
-
-	// pick a random connection to test the waters
-	conns := r.conns()
-	if len(conns) == 0 {
-		r.log(LogLevelWarning, event("no connection available to resume"), "no connection available to resume")
-		r.log(LogLevelWarning, event("backing off", "delay", time.Second), "backing off for %s", time.Second)
-		r.backoff(time.Second)
-		return
-	}
-	r.rngMtx.Lock()
-	idx := r.rng.Intn(len(conns))
-	r.rngMtx.Unlock()
-	choice := conns[idx]
-
-	r.log(LogLevelWarning, event("backoff timeout expired, sending RDY 1", "nsqd", choice.String()),
-		"(%s) backoff timeout expired, sending RDY 1",
-		choice.String())
-
-	// while in backoff only ever let 1 message at a time through
-	err := r.updateRDY(choice, 1)
-	if err != nil {
-		r.log(LogLevelWarning, event("error resuming RDY 1", "nsqd", choice.String(), "error", err), "(%s) error resuming RDY 1 - %s", choice.String(), err)
-		r.log(LogLevelWarning, event("backing off", "delay", time.Second), "backing off for %s", time.Second)
-		r.backoff(time.Second)
-		return
-	}
-
-	atomic.StoreInt64(&r.backoffDuration, 0)
-}
-
-func (r *Consumer) inBackoff() bool {
-	return atomic.LoadInt32(&r.backoffCounter) > 0
-}
-
-func (r *Consumer) inBackoffTimeout() bool {
-	return atomic.LoadInt64(&r.backoffDuration) > 0
-}
-
-func (r *Consumer) maybeUpdateRDY(conn *Conn) {
-	inBackoff := r.inBackoff()
-	inBackoffTimeout := r.inBackoffTimeout()
-	if inBackoff || inBackoffTimeout {
-		if r.logEnabled(LogLevelDebug) {
-			r.log(LogLevelDebug, event("skip sending RDY",
-				"nsqd", conn.String(),
-				"in_backoff", inBackoff, "in_backoff_timeout", inBackoffTimeout), "(%s) skip sending RDY inBackoff:%v || inBackoffTimeout:%v",
-				conn, inBackoff, inBackoffTimeout)
-		}
-		return
-	}
-
-	count := r.maxInFlightForConn(conn)
-	r.log(LogLevelDebug, event("sending RDY", "nsqd", conn.String(), "rdy", count), "(%s) sending RDY %d", conn, count)
-	if err := r.updateRDY(conn, count); err != nil {
-		r.log(LogLevelWarning, event("error sending RDY", "nsqd", conn.String(), "rdy", count, "error", err), "(%s) error sending RDY %d: %v", conn, count, err)
-	}
+func (r *Consumer) onBackoffTimeout() {
+	r.updateState((*consumerState).timerFired)
 }
 
 func (r *Consumer) rdyLoop() {
@@ -967,7 +846,7 @@ func (r *Consumer) rdyLoop() {
 	for {
 		select {
 		case <-redistributeTicker.C:
-			r.redistributeRDY()
+			r.updateState(r.redistributeRDY)
 		case <-r.exitChan:
 			goto exit
 		}
@@ -979,176 +858,49 @@ exit:
 	r.wg.Done()
 }
 
-func (r *Consumer) updateRDY(c *Conn, count int64) error {
-	if c.IsClosing() {
-		return ErrClosing
-	}
-
-	// never exceed the nsqd's configured max RDY count
-	if count > c.MaxRDY() {
-		count = c.MaxRDY()
-	}
-
-	// stop any pending retry of an old RDY update
-	r.rdyRetryMtx.Lock()
-	if timer, ok := r.rdyRetryTimers[c.String()]; ok {
-		timer.Stop()
-		delete(r.rdyRetryTimers, c.String())
-	}
-	r.rdyRetryMtx.Unlock()
-
-	// never exceed our global max in flight. truncate if possible.
-	// this could help a new connection get partial max-in-flight
-	rdyCount := c.RDY()
-	maxPossibleRdy := int64(r.getMaxInFlight()) - atomic.LoadInt64(&r.totalRdyCount) + rdyCount
-	if maxPossibleRdy > 0 && maxPossibleRdy < count {
-		count = maxPossibleRdy
-	}
-	if maxPossibleRdy <= 0 && count > 0 {
-		if rdyCount == 0 {
-			// we wanted to exit a zero RDY count but we couldn't send it...
-			// in order to prevent eternal starvation we reschedule this attempt
-			// (if any other RDY update succeeds this timer will be stopped)
-			r.rdyRetryMtx.Lock()
-			r.rdyRetryTimers[c.String()] = time.AfterFunc(5*time.Second,
-				func() {
-					r.updateRDY(c, count)
-				})
-			r.rdyRetryMtx.Unlock()
-		}
-		return ErrOverMaxInFlight
-	}
-
-	return r.sendRDY(c, count)
-}
-
-func (r *Consumer) sendRDY(c *Conn, count int64) error {
-	if count == 0 && c.LastRDY() == 0 {
-		// no need to send. It's already that RDY count
-		return nil
-	}
-
-	atomic.AddInt64(&r.totalRdyCount, count-c.RDY())
-
-	lastRDY := c.LastRDY()
-	c.SetRDY(count)
-	if count == lastRDY {
-		return nil
-	}
-
-	err := c.WriteCommandWithContext(context.Background(), Ready(int(count)))
-	if err != nil {
-		r.log(LogLevelError, event("error sending RDY", "nsqd", c.String(), "rdy", count, "error", err), "(%s) error sending RDY %d - %s", c.String(), count, err)
-		return err
-	}
-	return nil
-}
-
-func (r *Consumer) redistributeRDY() {
-	if r.inBackoffTimeout() {
-		return
-	}
-
-	// if an external heuristic set needRDYRedistributed we want to wait
-	// until we can actually redistribute to proceed
-	conns := r.conns()
-	if len(conns) == 0 {
-		return
-	}
-
-	maxInFlight := r.getMaxInFlight()
-	if len(conns) > int(maxInFlight) {
-		r.log(LogLevelDebug, event("redistributing RDY state, more connections than max_in_flight",
-			"connections", len(conns),
-			"max_in_flight", maxInFlight), "redistributing RDY state (%d conns > %d max_in_flight)",
-			len(conns), maxInFlight)
-		atomic.StoreInt32(&r.needRDYRedistributed, 1)
-	}
-
-	if r.inBackoff() && len(conns) > 1 {
-		r.log(LogLevelDebug, event("redistributing RDY state, in backoff", "connections", len(conns)), "redistributing RDY state (in backoff and %d conns > 1)", len(conns))
-		atomic.StoreInt32(&r.needRDYRedistributed, 1)
-	}
-
-	if !atomic.CompareAndSwapInt32(&r.needRDYRedistributed, 1, 0) {
-		return
-	}
-
-	possibleConns := make([]*Conn, 0, len(conns))
-	for _, c := range conns {
-		lastMsgDuration := time.Since(c.LastMessageTime())
-		lastRdyDuration := time.Since(c.LastRdyTime())
-		rdyCount := c.RDY()
-		r.log(LogLevelDebug, event("connection RDY state",
-			"nsqd", c.String(),
-			"rdy", rdyCount, "since_last_message", lastMsgDuration), "(%s) rdy: %d (last message received %s)",
-			c.String(), rdyCount, lastMsgDuration)
-		if rdyCount > 0 {
-			if lastMsgDuration > r.config.LowRdyIdleTimeout {
-				r.log(LogLevelDebug, event("idle connection, giving up RDY", "nsqd", c.String()), "(%s) idle connection, giving up RDY", c.String())
-				r.updateRDY(c, 0)
-			} else if lastRdyDuration > r.config.LowRdyTimeout {
-				r.log(LogLevelDebug, event("RDY timeout, giving up RDY", "nsqd", c.String()), "(%s) RDY timeout, giving up RDY", c.String())
-				r.updateRDY(c, 0)
-			}
-		}
-		possibleConns = append(possibleConns, c)
-	}
-
-	availableMaxInFlight := int64(maxInFlight) - atomic.LoadInt64(&r.totalRdyCount)
-	if r.inBackoff() {
-		availableMaxInFlight = 1 - atomic.LoadInt64(&r.totalRdyCount)
-	}
-
-	for len(possibleConns) > 0 && availableMaxInFlight > 0 {
-		availableMaxInFlight--
-		r.rngMtx.Lock()
-		i := r.rng.Int() % len(possibleConns)
-		r.rngMtx.Unlock()
-		c := possibleConns[i]
-		// delete
-		possibleConns = append(possibleConns[:i], possibleConns[i+1:]...)
-		r.log(LogLevelDebug, event("redistributing RDY", "nsqd", c.String()), "(%s) redistributing RDY", c.String())
-		r.updateRDY(c, 1)
-	}
+// redistributeRDY rotates RDY when there isn't enough for every connection
+func (r *Consumer) redistributeRDY(s *consumerState) effects {
+	return s.takeTurns(func(c *stateConn) bool {
+		return time.Since(c.conn.LastMessageTime()) > r.config.LowRdyIdleTimeout ||
+			time.Since(c.conn.LastRdyTime()) > r.config.LowRdyTimeout
+	})
 }
 
 // Stop will initiate a graceful stop of the Consumer (permanent)
 //
 // NOTE: receive on StopChan to block until this process completes
 func (r *Consumer) Stop() {
-	if !atomic.CompareAndSwapInt32(&r.stopFlag, 0, 1) {
+	r.mtx.RLock()
+	running := r.state.running()
+	r.mtx.RUnlock()
+	if !running {
 		return
 	}
 
 	r.log(LogLevelInfo, event("stopping"), "stopping...")
 
-	if len(r.conns()) == 0 {
-		r.stopHandlers()
-	} else {
-		for _, c := range r.conns() {
-			err := c.WriteCommandWithContext(context.Background(), StartClose())
-			if err != nil {
-				r.log(LogLevelError, event("error sending CLS", "nsqd", c.String(), "error", err), "(%s) error sending CLS - %s", c.String(), err)
-			}
-		}
-
-		time.AfterFunc(time.Second*30, func() {
-			// if we've waited this long handlers are blocked on processing messages
-			// so we can't just stopHandlers (if any adtl. messages were pending processing
-			// we would cause a panic on channel close)
+	r.updateState(func(s *consumerState) effects {
+		// cancel connection attempts
+		r.cancelStop()
+		e := s.stop()
+		if s.mode == modeStopping {
+			// if this takes too long handlers are blocked on processing
+			// messages, so we can't just close their channel (if any adtl.
+			// messages were pending processing we would cause a panic)
 			//
-			// instead, we just bypass handler closing and skip to the final exit
-			r.exit()
-		})
-	}
+			// instead, we just bypass that and skip to the final exit
+			time.AfterFunc(time.Second*30, r.giveUp)
+		}
+		return e
+	})
 }
 
-func (r *Consumer) stopHandlers() {
-	r.stopHandler.Do(func() {
-		r.log(LogLevelInfo, event("stopping handlers"), "stopping handlers")
-		close(r.incomingMessages)
+func (r *Consumer) giveUp() {
+	r.updateState(func(s *consumerState) effects {
+		s.gaveUp()
+		return effects{}
 	})
+	r.exit()
 }
 
 // AddHandler sets the Handler for messages received by this Consumer. This can be called
