@@ -67,6 +67,15 @@ func TestProducerPoolPublish(t *testing.T) {
 		"MultiPublish": func(t *testing.T, p *ProducerPool) error {
 			return p.MultiPublishWithContext(context.Background(), "topic", [][]byte{[]byte("body")})
 		},
+		"Publish without context": func(t *testing.T, p *ProducerPool) error {
+			return p.Publish("topic", []byte("body"))
+		},
+		"DeferredPublish without context": func(t *testing.T, p *ProducerPool) error {
+			return p.DeferredPublish("topic", time.Second, []byte("body"))
+		},
+		"MultiPublish without context": func(t *testing.T, p *ProducerPool) error {
+			return p.MultiPublish("topic", [][]byte{[]byte("body")})
+		},
 	}
 	for method, publish := range publishers {
 		for _, tc := range tests {

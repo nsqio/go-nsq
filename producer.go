@@ -136,10 +136,6 @@ func NewProducer(addr string, config *Config) (*Producer, error) {
 }
 
 // Ping calls [Producer.PingWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.PingWithContext].
-//
-//go:fix inline
 func (w *Producer) Ping() error {
 	return w.PingWithContext(context.Background())
 }
@@ -245,10 +241,6 @@ func (w *Producer) Stop() {
 }
 
 // PublishAsync calls [Producer.PublishAsyncWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.PublishAsyncWithContext].
-//
-//go:fix inline
 func (w *Producer) PublishAsync(topic string, body []byte, doneChan chan *ProducerTransaction,
 	args ...interface{}) error {
 	return w.PublishAsyncWithContext(context.Background(), topic, body, doneChan, args...)
@@ -267,10 +259,6 @@ func (w *Producer) PublishAsyncWithContext(ctx context.Context, topic string, bo
 }
 
 // MultiPublishAsync calls [Producer.MultiPublishAsyncWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.MultiPublishAsyncWithContext].
-//
-//go:fix inline
 func (w *Producer) MultiPublishAsync(topic string, body [][]byte, doneChan chan *ProducerTransaction,
 	args ...interface{}) error {
 	return w.MultiPublishAsyncWithContext(context.Background(), topic, body, doneChan, args...)
@@ -293,10 +281,6 @@ func (w *Producer) MultiPublishAsyncWithContext(ctx context.Context, topic strin
 }
 
 // Publish calls [Producer.PublishWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.PublishWithContext].
-//
-//go:fix inline
 func (w *Producer) Publish(topic string, body []byte) error {
 	return w.PublishWithContext(context.Background(), topic, body)
 }
@@ -308,10 +292,6 @@ func (w *Producer) PublishWithContext(ctx context.Context, topic string, body []
 }
 
 // MultiPublish calls [Producer.MultiPublishWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.MultiPublishWithContext].
-//
-//go:fix inline
 func (w *Producer) MultiPublish(topic string, body [][]byte) error {
 	return w.MultiPublishWithContext(context.Background(), topic, body)
 }
@@ -327,10 +307,6 @@ func (w *Producer) MultiPublishWithContext(ctx context.Context, topic string, bo
 }
 
 // DeferredPublish calls [Producer.DeferredPublishWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.DeferredPublishWithContext].
-//
-//go:fix inline
 func (w *Producer) DeferredPublish(topic string, delay time.Duration, body []byte) error {
 	return w.DeferredPublishWithContext(context.Background(), topic, delay, body)
 }
@@ -343,10 +319,6 @@ func (w *Producer) DeferredPublishWithContext(ctx context.Context, topic string,
 }
 
 // DeferredPublishAsync calls [Producer.DeferredPublishAsyncWithContext] with [context.Background].
-//
-// Deprecated: use [Producer.DeferredPublishAsyncWithContext].
-//
-//go:fix inline
 func (w *Producer) DeferredPublishAsync(topic string, delay time.Duration, body []byte,
 	doneChan chan *ProducerTransaction, args ...interface{}) error {
 	return w.DeferredPublishAsyncWithContext(context.Background(), topic, delay, body, doneChan, args...)

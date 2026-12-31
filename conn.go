@@ -194,10 +194,6 @@ func (c *Conn) getLogLevel() LogLevel {
 }
 
 // Connect calls [Conn.ConnectWithContext] with [context.Background].
-//
-// Deprecated: use [Conn.ConnectWithContext].
-//
-//go:fix inline
 func (c *Conn) Connect() (*IdentifyResponse, error) {
 	return c.ConnectWithContext(context.Background())
 }
@@ -353,10 +349,6 @@ func (c *Conn) Write(p []byte) (int, error) {
 }
 
 // WriteCommand calls [Conn.WriteCommandWithContext] with [context.Background].
-//
-// Deprecated: use [Conn.WriteCommandWithContext].
-//
-//go:fix inline
 func (c *Conn) WriteCommand(cmd *Command) error {
 	return c.WriteCommandWithContext(context.Background(), cmd)
 }
