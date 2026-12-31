@@ -57,6 +57,11 @@ func NewProducerPool(addrs []string, cfg *Config) (*ProducerPool, error) {
 	return p, nil
 }
 
+// Publish calls [ProducerPool.PublishWithContext] with [context.Background].
+func (p *ProducerPool) Publish(topic string, body []byte) error {
+	return p.PublishWithContext(context.Background(), topic, body)
+}
+
 // PublishWithContext does a round-robin publish. If a publish fails it is retried sequentially
 // against the next producers in the pool, up to MaxAttempts in total.
 // The error from the last attempt is returned.
@@ -68,12 +73,22 @@ func (p *ProducerPool) PublishWithContext(ctx context.Context, topic string, bod
 	})
 }
 
+// DeferredPublish calls [ProducerPool.DeferredPublishWithContext] with [context.Background].
+func (p *ProducerPool) DeferredPublish(topic string, delay time.Duration, body []byte) error {
+	return p.DeferredPublishWithContext(context.Background(), topic, delay, body)
+}
+
 // DeferredPublishWithContext is PublishWithContext where the message will queue at the channel
 // level until the delay expires
 func (p *ProducerPool) DeferredPublishWithContext(ctx context.Context, topic string, delay time.Duration, body []byte) error {
 	return p.retry(ctx, topic, func(producer *Producer) error {
 		return producer.DeferredPublishWithContext(ctx, topic, delay, body)
 	})
+}
+
+// MultiPublish calls [ProducerPool.MultiPublishWithContext] with [context.Background].
+func (p *ProducerPool) MultiPublish(topic string, body [][]byte) error {
+	return p.MultiPublishWithContext(context.Background(), topic, body)
 }
 
 // MultiPublishWithContext is PublishWithContext for a slice of message bodies
