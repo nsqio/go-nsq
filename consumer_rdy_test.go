@@ -323,6 +323,58 @@ func TestConsumerFailsWhileConnecting(t *testing.T) {
 	eventually(t, []int64{1}, n)
 }
 
+// each closed connection used to start another reconnect loop
+func TestConsumerOneReconnectLoop(t *testing.T) {
+	// not a multiple of the 100ms that closing takes, loops that run at the
+	// same time would hide each other
+	const interval = 70 * time.Millisecond
+	n := newRDYNSQD(t, 0)
+	close(n.identify)
+	config := NewConfig()
+	config.LookupdPollInterval = interval
+	config.MaxInFlight = 10
+	n.maxRdy = 1 // for the first message below
+	var up int32
+	closing := make(chan struct{}, 1000)
+	config.Logger = slog.New(logHook{nullLogger.Handler(), func(msg string) {
+		switch {
+		case msg == "beginning close":
+			closing <- struct{}{}
+		case strings.HasPrefix(msg, "max RDY count less") && atomic.LoadInt32(&up) == 0:
+			// late enough for SUB to fail, which only happens if connections
+			// are reset
+			n.mtx.Lock()
+			for _, conn := range n.conns {
+				conn.(*net.TCPConn).SetLinger(0)
+			}
+			n.mtx.Unlock()
+			n.closeConns()
+			<-closing
+		}
+	}})
+	q := newRDYConsumer(t, config, succeed)
+	defer stopConsumer(t, q)
+	start := time.Now()
+	if err := q.ConnectToNSQD(n.addr()); err == nil {
+		t.Fatal("SUB did not fail")
+	}
+	time.Sleep(15 * interval)
+	n.mtx.Lock()
+	attempts := len(n.conns)
+	n.mtx.Unlock()
+	// each attempt waits for the interval first
+	if most := 1 + int(time.Since(start)/interval); attempts < 3 || attempts > most {
+		t.Fatalf("got %d attempts, want 3 to %d", attempts, most)
+	}
+	atomic.StoreInt32(&up, 1)
+	eventually(t, []int64{1}, n)
+	waitFor(t, "the loop ends", func() bool {
+		q.mtx.RLock()
+		defer q.mtx.RUnlock()
+		return len(q.reconnecting) == 0
+	})
+}
+
 // closing an old connection must not remove a new one to the same nsqd
 func TestConsumerOldConnectionCloses(t *testing.T) {
 	n := newRDYNSQD(t, 0)

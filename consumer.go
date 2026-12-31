@@ -104,6 +104,7 @@ type Consumer struct {
 
 	pendingConnections map[string]context.CancelFunc // cancels the attempt
 	connections        map[string]*Conn
+	reconnecting       map[string]bool // addresses with a running reconnectLoop
 
 	nsqdTCPAddrs []string
 
@@ -165,6 +166,7 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 
 		pendingConnections: make(map[string]context.CancelFunc),
 		connections:        make(map[string]*Conn),
+		reconnecting:       make(map[string]bool),
 
 		lookupdRecheckChan: make(chan int, 1),
 
@@ -768,10 +770,14 @@ func (r *Consumer) onConnClose(c *Conn) {
 		return
 	}
 
-	r.mtx.RLock()
+	r.mtx.Lock()
 	numLookupd := len(r.lookupdHTTPAddrs)
-	reconnect := indexOf(c.String(), r.nsqdTCPAddrs) >= 0
-	r.mtx.RUnlock()
+	// only one loop per address
+	reconnect := numLookupd == 0 && !r.reconnecting[c.String()] && indexOf(c.String(), r.nsqdTCPAddrs) >= 0
+	if reconnect {
+		r.reconnecting[c.String()] = true
+	}
+	r.mtx.Unlock()
 	if numLookupd > 0 {
 		// trigger a poll of the lookupd
 		select {
@@ -781,33 +787,52 @@ func (r *Consumer) onConnClose(c *Conn) {
 	} else if reconnect {
 		// there are no lookupd and we still have this nsqd TCP address in our list...
 		// try to reconnect after a bit
-		go func(addr string) {
-			for {
-				r.log(LogLevelInfo, event("re-connecting to nsqd", "nsqd", addr, "delay", r.config.LookupdPollInterval), "(%s) re-connecting in %s", addr, r.config.LookupdPollInterval)
-				select {
-				case <-time.After(r.config.LookupdPollInterval):
-				case <-r.stopCtx.Done():
-					return
-				}
-				r.mtx.RLock()
-				reconnect := indexOf(addr, r.nsqdTCPAddrs) >= 0
-				r.mtx.RUnlock()
-				if !reconnect {
-					r.log(LogLevelWarning, event("skipped reconnect after removal", "nsqd", addr), "(%s) skipped reconnect after removal...", addr)
-					return
-				}
-				err := r.ConnectToNSQD(addr)
-				if r.stopCtx.Err() != nil {
-					return
-				}
-				if err != nil && err != ErrAlreadyConnected {
-					r.log(LogLevelError, event("error connecting to nsqd", "nsqd", addr, "error", err), "(%s) error connecting to nsqd - %s", addr, err)
-					continue
-				}
-				break
-			}
-		}(c.String())
+		go r.reconnectLoop(c.String())
 	}
+}
+
+// reconnectLoop tries to connect to addr until it succeeds or addr is removed
+func (r *Consumer) reconnectLoop(addr string) {
+	for {
+		r.log(LogLevelInfo, event("re-connecting to nsqd", "nsqd", addr, "delay", r.config.LookupdPollInterval), "(%s) re-connecting in %s", addr, r.config.LookupdPollInterval)
+		select {
+		case <-time.After(r.config.LookupdPollInterval):
+		case <-r.stopCtx.Done():
+			return
+		}
+		if r.reconnected(addr) {
+			return
+		}
+		err := r.ConnectToNSQD(addr)
+		if r.stopCtx.Err() != nil {
+			return
+		}
+		if err != nil && err != ErrAlreadyConnected {
+			r.log(LogLevelError, event("error connecting to nsqd", "nsqd", addr, "error", err), "(%s) error connecting to nsqd - %s", addr, err)
+		}
+		if r.reconnected(addr) {
+			return
+		}
+	}
+}
+
+// reconnected returns whether reconnectLoop is done. We can't rely on the
+// error from ConnectToNSQD, because the connection could have closed since
+// then.
+func (r *Consumer) reconnected(addr string) bool {
+	r.mtx.Lock()
+	_, connected := r.connections[addr]
+	removed := indexOf(addr, r.nsqdTCPAddrs) == -1
+	done := connected || removed
+	if done {
+		delete(r.reconnecting, addr)
+	}
+	r.mtx.Unlock()
+
+	if removed {
+		r.log(LogLevelWarning, event("skipped reconnect after removal", "nsqd", addr), "(%s) skipped reconnect after removal...", addr)
+	}
+	return done
 }
 
 // updateState is the only way to change the state. change is called with mtx
