@@ -16,10 +16,8 @@ const (
 	modeWaiting
 	// backing off, one message at a time to test the waters
 	modeTesting
-	// Stop was called, there still are connections
+	// permanent, Stop was called
 	modeStopping
-	// permanent
-	modeStopped
 )
 
 func (m consumerMode) String() string {
@@ -32,8 +30,6 @@ func (m consumerMode) String() string {
 		return "testing"
 	case modeStopping:
 		return "stopping"
-	case modeStopped:
-		return "stopped"
 	}
 	return "invalid"
 }
@@ -113,7 +109,7 @@ func newConsumerState(maxInFlight int64, strategy BackoffStrategy, maxBackoff ti
 }
 
 func (s *consumerState) running() bool {
-	return s.mode != modeStopping && s.mode != modeStopped
+	return s.mode != modeStopping
 }
 
 // budget is the max total RDY
@@ -157,7 +153,6 @@ func (s *consumerState) closed(c *stateConn) effects {
 	}
 	s.conns = slices.Delete(s.conns, i, i+1)
 	if !s.running() && len(s.conns) == 0 {
-		s.mode = modeStopped
 		return effects{closeHandlers: true}
 	}
 	return s.divide()
@@ -252,19 +247,17 @@ func (s *consumerState) takeTurns(yields func(*stateConn) bool) effects {
 	return e
 }
 
-// stop is permanent. When there are connections, the caller has to call gaveUp
-// if they take too long to close.
+// stop is permanent
 func (s *consumerState) stop() effects {
 	if !s.running() {
 		return effects{}
 	}
+	s.mode = modeStopping
 	s.level = 0
 	if len(s.conns) == 0 {
-		s.mode = modeStopped
 		return effects{closeHandlers: true}
 	}
 
-	s.mode = modeStopping
 	var e effects
 	for _, c := range s.conns {
 		// not in rdyChanged, CLS implies RDY 0
@@ -274,14 +267,6 @@ func (s *consumerState) stop() effects {
 		}
 	}
 	return e
-}
-
-// gaveUp is called when handlers take too long to answer after stop. They can
-// still do that, so their channel is only closed after the last connection.
-func (s *consumerState) gaveUp() {
-	if s.mode == modeStopping {
-		s.mode = modeStopped
-	}
 }
 
 // divide sets the RDY of every connection so that it adds up to the budget (or

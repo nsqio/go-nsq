@@ -2,8 +2,12 @@ package nsq
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"slices"
 	"strings"
@@ -21,9 +25,13 @@ type rdyNSQD struct {
 	messages int32         // number left to send
 	rdy      int64         // last RDY received
 	closing  int32         // received CLS
+	maxRdy   int           // for the IDENTIFY response, if not 0
+	open     int32         // connections
+	received int32         // number of times RDY went from 0 to 1 or more
 
 	mtx      sync.Mutex
 	commands []string
+	conns    []net.Conn
 }
 
 func newRDYNSQD(t *testing.T, messages int) *rdyNSQD {
@@ -39,6 +47,9 @@ func newRDYNSQD(t *testing.T, messages int) *rdyNSQD {
 			if err != nil {
 				return
 			}
+			n.mtx.Lock()
+			n.conns = append(n.conns, conn)
+			n.mtx.Unlock()
 			go n.serve(conn)
 		}
 	}()
@@ -47,6 +58,8 @@ func newRDYNSQD(t *testing.T, messages int) *rdyNSQD {
 
 func (n *rdyNSQD) serve(conn net.Conn) {
 	defer conn.Close()
+	atomic.AddInt32(&n.open, 1)
+	defer atomic.AddInt32(&n.open, -1)
 	inFlight := int64(0)
 	r := bufio.NewReader(conn)
 	r.Discard(4) // magic
@@ -65,7 +78,11 @@ func (n *rdyNSQD) serve(conn net.Conn) {
 			binary.Read(r, binary.BigEndian, &size)
 			io.CopyN(io.Discard, r, int64(size))
 			<-n.identify
-			conn.Write(framedResponse(FrameTypeResponse, []byte("OK")))
+			answer := "OK"
+			if n.maxRdy > 0 {
+				answer = fmt.Sprintf(`{"max_rdy_count": %d}`, n.maxRdy)
+			}
+			conn.Write(framedResponse(FrameTypeResponse, []byte(answer)))
 		case "SUB":
 			conn.Write(framedResponse(FrameTypeResponse, []byte("OK")))
 		case "RDY":
@@ -73,7 +90,9 @@ func (n *rdyNSQD) serve(conn net.Conn) {
 			for _, d := range params {
 				count = count*10 + int64(d-'0')
 			}
-			atomic.StoreInt64(&n.rdy, count)
+			if atomic.SwapInt64(&n.rdy, count) == 0 && count > 0 {
+				atomic.AddInt32(&n.received, 1)
+			}
 		case "FIN", "REQ":
 			inFlight--
 		case "CLS":
@@ -88,11 +107,22 @@ func (n *rdyNSQD) serve(conn net.Conn) {
 	}
 }
 
+// closeConns closes all connections, as if nsqd crashed
+func (n *rdyNSQD) closeConns() {
+	n.mtx.Lock()
+	defer n.mtx.Unlock()
+	for _, conn := range n.conns {
+		conn.Close()
+	}
+}
+
 func (n *rdyNSQD) addr() string { return n.Addr().String() }
 
 // newRDYConsumer returns a Consumer that is connected to nsqds
 func newRDYConsumer(t *testing.T, config *Config, handler Handler, nsqds ...*rdyNSQD) *Consumer {
-	config.Logger = nullLogger
+	if config.Logger == nil {
+		config.Logger = nullLogger
+	}
 	q, err := NewConsumer("rdy", "ch", config)
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +145,47 @@ func stopConsumer(t *testing.T, q *Consumer) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("consumer did not stop")
 	}
+}
+
+// waitFor waits until done returns true
+func waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never happened: %s", what)
+		}
+	}
+}
+
+// logHook calls a function for each log message, before the caller continues
+type logHook struct {
+	slog.Handler
+	hook func(string)
+}
+
+func (h logHook) Handle(_ context.Context, r slog.Record) error { h.hook(r.Message); return nil }
+func (h logHook) WithAttrs([]slog.Attr) slog.Handler            { return h }
+
+// whileConnecting returns a config that calls hook once in ConnectToNSQD, when
+// it's connected but the Consumer doesn't use the connection yet. logged is
+// closed once that text is logged.
+func whileConnecting(n *rdyNSQD, text string, hook func(logged chan struct{})) *Config {
+	// this is logged at just the right time, when max RDY is less than
+	// max-in-flight
+	n.maxRdy = 1
+	config := NewConfig()
+	config.MaxInFlight = 10
+	logged := make(chan struct{})
+	var once, onceLogged sync.Once
+	config.Logger = slog.New(logHook{nullLogger.Handler(), func(msg string) {
+		if strings.HasPrefix(msg, "max RDY count less") {
+			once.Do(func() { hook(logged) })
+		}
+		if text != "" && strings.HasPrefix(msg, text) {
+			onceLogged.Do(func() { close(logged) })
+		}
+	}})
+	return config
 }
 
 // eventually waits until the nsqds have these RDY counts, in any order
@@ -168,16 +239,114 @@ func TestConsumerStopWhileConnecting(t *testing.T) {
 	}
 }
 
-// #326: neither does the loop that connects again
+// Stop at any point while reconnecting
 func TestConsumerStopWhileReconnecting(t *testing.T) {
-	config := NewConfig()
-	config.LookupdPollInterval = 10 * time.Millisecond
 	for i := 0; i < 20; i++ {
-		n := newRDYNSQD(t, 1)
-		q := newRDYConsumer(t, config, succeed, n)
-		q.conns()[0].conn.Close()
-		time.Sleep(time.Duration(i%20) * time.Millisecond)
-		stopConsumer(t, q)
+		i := i
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			config := NewConfig()
+			config.LookupdPollInterval = 10 * time.Millisecond
+			n := newRDYNSQD(t, 1)
+			q := newRDYConsumer(t, config, succeed, n)
+			q.conns()[0].conn.Close()
+			time.Sleep(time.Duration(100+i) * time.Millisecond)
+			stopConsumer(t, q)
+		})
+	}
+}
+
+// a new connection that isn't used yet has to be closed
+func TestConsumerConnectAbandoned(t *testing.T) {
+	for name, abandon := range map[string]func(*Consumer, string){
+		"stop":       func(q *Consumer, _ string) { q.Stop() },
+		"disconnect": func(q *Consumer, addr string) { q.DisconnectFromNSQD(addr) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var q *Consumer
+			n := newRDYNSQD(t, 1)
+			close(n.identify)
+			config := whileConnecting(n, "", func(chan struct{}) { abandon(q, n.addr()) })
+			q = newRDYConsumer(t, config, succeed)
+			if err := q.ConnectToNSQD(n.addr()); !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v, want %v", err, context.Canceled)
+			}
+			waitFor(t, "nsqd has no connection", func() bool { return atomic.LoadInt32(&n.open) == 0 })
+			if atomic.LoadInt32(&n.received) != 0 || q.Stats().Connections != 0 {
+				t.Fatal("the connection was used")
+			}
+			stopConsumer(t, q)
+		})
+	}
+}
+
+// this was a data race, before nsqd responded to IDENTIFY
+func TestConsumerDisconnectWhileConnecting(t *testing.T) {
+	n := newRDYNSQD(t, 0)
+	q := newRDYConsumer(t, NewConfig(), succeed)
+	defer stopConsumer(t, q)
+	connected := make(chan error)
+	go func() { connected <- q.ConnectToNSQD(n.addr()) }()
+	waitFor(t, "disconnect", func() bool { return q.DisconnectFromNSQD(n.addr()) == nil })
+	select {
+	case err := <-connected:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still connecting after DisconnectFromNSQD")
+	}
+	close(n.identify)
+}
+
+// a connection that fails before the Consumer uses it isn't an error,
+// otherwise we'd have two reconnect loops
+func TestConsumerFailsWhileConnecting(t *testing.T) {
+	var q *Consumer
+	n := newRDYNSQD(t, 0)
+	close(n.identify)
+	config := whileConnecting(n, "beginning close", func(logged chan struct{}) {
+		n.closeConns()
+		<-logged
+	})
+	config.LookupdPollInterval = 10 * time.Millisecond
+	q = newRDYConsumer(t, config, succeed)
+	defer stopConsumer(t, q)
+	if err := q.ConnectToNSQD(n.addr()); err != nil {
+		t.Fatal(err)
+	}
+	if got := q.Stats().Connections; got != 0 {
+		t.Fatalf("got %d connections, want 0", got)
+	}
+	eventually(t, []int64{1}, n)
+}
+
+// closing an old connection must not remove a new one to the same nsqd
+func TestConsumerOldConnectionCloses(t *testing.T) {
+	n := newRDYNSQD(t, 0)
+	close(n.identify)
+	config := whileConnecting(n, "beginning close", func(logged chan struct{}) {
+		n.closeConns()
+		<-logged // the rest takes 100ms
+	})
+	var closed int32
+	hook := config.Logger.Handler().(logHook).hook
+	config.Logger = slog.New(logHook{nullLogger.Handler(), func(msg string) {
+		hook(msg)
+		if msg == "connections left alive" {
+			atomic.StoreInt32(&closed, 1)
+		}
+	}})
+	q := newRDYConsumer(t, config, succeed)
+	defer stopConsumer(t, q)
+	for i := 0; i < 2; i++ {
+		if err := q.ConnectToNSQD(n.addr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "the old one closes", func() bool { return atomic.LoadInt32(&closed) == 1 })
+	if got := q.Stats().Connections; got != 1 {
+		t.Fatalf("got %d connections, want 1", got)
 	}
 }
 
@@ -206,6 +375,18 @@ func TestConsumerMaxInFlightRemainder(t *testing.T) {
 		q.ChangeMaxInFlight(tc.maxInFlight)
 		eventually(t, tc.want, nsqds...)
 	}
+}
+
+// lowering max-in-flight was ignored when all of it was in use
+func TestConsumerLowerMaxInFlight(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 10
+	nsqds := []*rdyNSQD{newRDYNSQD(t, 0), newRDYNSQD(t, 0)}
+	q := newRDYConsumer(t, config, succeed, nsqds...)
+	defer stopConsumer(t, q)
+	eventually(t, []int64{5, 5}, nsqds...)
+	q.ChangeMaxInFlight(2)
+	eventually(t, []int64{1, 1}, nsqds...)
 }
 
 func TestConsumerPauseWhileTesting(t *testing.T) {
@@ -274,4 +455,99 @@ func TestConsumerDuplicateConnect(t *testing.T) {
 	if got := q.Stats().Connections; got != 1 {
 		t.Fatalf("got %d connections, want 1", got)
 	}
+}
+
+func TestConsumerMaxRdyOfNSQD(t *testing.T) {
+	small, other := newRDYNSQD(t, 0), newRDYNSQD(t, 0)
+	small.maxRdy = 2
+	config := NewConfig()
+	config.MaxInFlight = 10
+	q := newRDYConsumer(t, config, succeed, small, other)
+	defer stopConsumer(t, q)
+	eventually(t, []int64{2, 8}, small, other)
+}
+
+func TestConsumerBrokenGivesUpRDY(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 10
+	broken, other := newRDYNSQD(t, 1), newRDYNSQD(t, 0)
+	started, finish := make(chan struct{}), make(chan struct{})
+	block := HandlerFunc(func(*Message) error {
+		close(started)
+		<-finish
+		return nil
+	})
+	q := newRDYConsumer(t, config, block, broken, other)
+	<-started
+	eventually(t, []int64{5, 5}, broken, other)
+	broken.closeConns()
+	// the handler still has a message from it
+	eventually(t, []int64{10}, other)
+	close(finish)
+	stopConsumer(t, q)
+}
+
+func TestConsumerTakesTurns(t *testing.T) {
+	config := NewConfig()
+	config.RDYRedistributeInterval = time.Millisecond
+	nsqds := []*rdyNSQD{newRDYNSQD(t, 0), newRDYNSQD(t, 0), newRDYNSQD(t, 0)}
+	q := newRDYConsumer(t, config, succeed, nsqds...)
+	defer stopConsumer(t, q)
+	for _, c := range q.conns() {
+		atomic.StoreInt64(&c.lastMsgTimestamp, 0) // as if idle for a long time
+	}
+	waitFor(t, "all have RDY twice", func() bool {
+		return !slices.ContainsFunc(nsqds, func(n *rdyNSQD) bool { return atomic.LoadInt32(&n.received) < 2 })
+	})
+}
+
+// connections have to end up with the last RDY, even with concurrent updates
+// (mostly useful with -race)
+func TestConsumerRDYInOrder(t *testing.T) {
+	q := newRDYConsumer(t, NewConfig(), succeed)
+	defer q.exit()
+	var conns []*Conn
+	for i := 0; i < 200; i++ { // enough for this to take a moment
+		c := NewConn("", &q.config, &consumerConnDelegate{q})
+		q.updateState(func(s *consumerState) (e effects) {
+			c.state, e = s.opened(2500)
+			c.state.conn = c
+			return e
+		})
+		conns = append(conns, c)
+	}
+	for round := 0; round < 300 && !t.Failed(); round++ {
+		var wg sync.WaitGroup
+		for i := 1; i <= 4; i++ {
+			wg.Add(1)
+			go func(maxInFlight int) {
+				defer wg.Done()
+				q.ChangeMaxInFlight(maxInFlight)
+			}(i * len(conns))
+		}
+		wg.Wait()
+		for i, c := range conns {
+			if got := atomic.LoadInt64(&c.wantedRdy); got != c.state.rdy {
+				t.Errorf("round %d: connection %d has RDY %d, want %d", round, i, got, c.state.rdy)
+				break
+			}
+		}
+	}
+}
+
+// Stop doesn't wait forever for a handler, which can still respond later
+func TestConsumerStopGivesUp(t *testing.T) {
+	n := newRDYNSQD(t, 1)
+	started, finish := make(chan struct{}), make(chan struct{})
+	block := HandlerFunc(func(*Message) error {
+		close(started)
+		<-finish
+		return nil
+	})
+	q := newRDYConsumer(t, NewConfig(), block, n)
+	q.stopTimeout = 50 * time.Millisecond
+	<-started
+	stopConsumer(t, q)
+	close(finish)
+	waitFor(t, "the connection closes", func() bool { return q.Stats().Connections == 0 })
 }

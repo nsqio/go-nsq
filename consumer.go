@@ -102,7 +102,7 @@ type Consumer struct {
 
 	incomingMessages chan *Message
 
-	pendingConnections map[string]*Conn
+	pendingConnections map[string]context.CancelFunc // cancels the attempt
 	connections        map[string]*Conn
 
 	nsqdTCPAddrs []string
@@ -121,6 +121,8 @@ type Consumer struct {
 	// done when Stop is called
 	stopCtx    context.Context
 	cancelStop context.CancelFunc
+	// how long Stop waits for handlers
+	stopTimeout time.Duration
 
 	// read from this channel to block until consumer is cleanly stopped
 	StopChan chan int
@@ -156,7 +158,7 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 
 		incomingMessages: make(chan *Message),
 
-		pendingConnections: make(map[string]*Conn),
+		pendingConnections: make(map[string]context.CancelFunc),
 		connections:        make(map[string]*Conn),
 
 		lookupdRecheckChan: make(chan int, 1),
@@ -165,6 +167,8 @@ func NewConsumer(topic string, channel string, config *Config) (*Consumer, error
 
 		StopChan: make(chan int),
 		exitChan: make(chan int),
+
+		stopTimeout: 30 * time.Second,
 	}
 	r.state = newConsumerState(int64(config.MaxInFlight), config.BackoffStrategy, config.MaxBackoffDuration, r.rng)
 	r.stopCtx, r.cancelStop = context.WithCancel(context.Background())
@@ -547,7 +551,9 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 		r.mtx.Unlock()
 		return ErrAlreadyConnected
 	}
-	r.pendingConnections[addr] = conn
+	ctx, cancel := context.WithCancel(r.stopCtx)
+	defer cancel()
+	r.pendingConnections[addr] = cancel
 	if idx := indexOf(addr, r.nsqdTCPAddrs); idx == -1 {
 		r.nsqdTCPAddrs = append(r.nsqdTCPAddrs, addr)
 	}
@@ -562,7 +568,7 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 		conn.Close()
 	}
 
-	resp, err := conn.ConnectWithContext(r.stopCtx)
+	resp, err := conn.ConnectWithContext(ctx)
 	if err != nil {
 		cleanupConnection()
 		return err
@@ -588,23 +594,23 @@ func (r *Consumer) ConnectToNSQD(addr string) error {
 
 	r.updateState(func(s *consumerState) (e effects) {
 		delete(r.pendingConnections, addr)
-		// it's already running so it could have failed
+		// Stop or DisconnectFromNSQD was called
+		if err = ctx.Err(); err != nil {
+			return effects{}
+		}
+		// it's already running so it could have failed, but that's not an
+		// error because onConnClose reconnects
 		if conn.IsClosing() {
-			err = ErrClosing
 			return effects{}
 		}
 		conn.state, e = s.opened(conn.MaxRDY())
-		if conn.state == nil {
-			err = errConsumerStopped
-			return effects{}
-		}
 		conn.state.conn = conn
 		r.connections[addr] = conn
 		return e
 	})
 	if err != nil {
 		conn.Close()
-		return err
+		return fmt.Errorf("[%s] connect abandoned - %w", conn, err)
 	}
 
 	return nil
@@ -637,8 +643,8 @@ func (r *Consumer) DisconnectFromNSQD(addr string) error {
 			conn.Close()
 			return s.startedClosing(conn.state)
 		}
-		if conn, ok := r.pendingConnections[addr]; ok {
-			conn.Close()
+		if cancel, ok := r.pendingConnections[addr]; ok {
+			cancel()
 		}
 		return effects{}
 	})
@@ -801,7 +807,7 @@ func (r *Consumer) updateState(change func(*consumerState) effects) {
 	e := change(r.state)
 	// NOTE: these don't block, and have to happen in the order of the events
 	for _, c := range e.rdyChanged {
-		c.conn.updateRDY(c.rdy)
+		c.conn.requestRDY(c.rdy)
 	}
 	if e.startTimer {
 		time.AfterFunc(e.timerDelay, r.onBackoffTimeout)
@@ -883,24 +889,16 @@ func (r *Consumer) Stop() {
 		// cancel connection attempts
 		r.cancelStop()
 		e := s.stop()
-		if s.mode == modeStopping {
+		if !e.closeHandlers {
 			// if this takes too long handlers are blocked on processing
 			// messages, so we can't just close their channel (if any adtl.
 			// messages were pending processing we would cause a panic)
 			//
 			// instead, we just bypass that and skip to the final exit
-			time.AfterFunc(time.Second*30, r.giveUp)
+			time.AfterFunc(r.stopTimeout, r.exit)
 		}
 		return e
 	})
-}
-
-func (r *Consumer) giveUp() {
-	r.updateState(func(s *consumerState) effects {
-		s.gaveUp()
-		return effects{}
-	})
-	r.exit()
 }
 
 // AddHandler sets the Handler for messages received by this Consumer. This can be called

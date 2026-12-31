@@ -32,6 +32,9 @@ type defaultsHandler interface {
 
 // BackoffStrategy defines a strategy for calculating the duration of time
 // a consumer should backoff for a given attempt
+//
+// NOTE: this is called with a lock held, Calculate must not call methods of
+// the Consumer
 type BackoffStrategy interface {
 	Calculate(attempt int) time.Duration
 }

@@ -53,7 +53,7 @@ type Conn struct {
 	messagesInFlight int64
 	maxRdyCount      int64
 	rdyCount         int64
-	nextRdyCount     int64 // see updateRDY
+	wantedRdy        int64 // rdyCount is the last one sent, see requestRDY
 	lastRdyTimestamp int64
 	lastMsgTimestamp int64
 
@@ -85,7 +85,7 @@ type Conn struct {
 
 	cmdChan         chan *Command
 	msgResponseChan chan *msgResponse
-	rdyChan         chan struct{} // nextRdyCount changed
+	rdyChan         chan struct{} // wantedRdy changed
 	exitChan        chan int
 	drainReady      chan int
 
@@ -314,23 +314,20 @@ func (c *Conn) SetRDY(rdy int64) {
 	}
 }
 
-// updateRDY makes writeLoop send a RDY count, or only the last one if this is
-// called again before that. It does not block.
-func (c *Conn) updateRDY(count int64) {
-	atomic.StoreInt64(&c.nextRdyCount, count)
-	if count > 0 {
-		atomic.StoreInt64(&c.lastRdyTimestamp, time.Now().UnixNano())
-	}
+// requestRDY makes writeLoop send a RDY count, without blocking. If it's
+// called again before that, only the last count is sent.
+func (c *Conn) requestRDY(count int64) {
+	atomic.StoreInt64(&c.wantedRdy, count)
 	select {
 	case c.rdyChan <- struct{}{}:
 	default:
 	}
 }
 
-// sendRDY sends the RDY count of the last updateRDY, if it is a new one. Only
-// writeLoop calls it.
+// sendRDY sends the last requested RDY count, if it changed. Only writeLoop
+// calls it.
 func (c *Conn) sendRDY() error {
-	count := atomic.LoadInt64(&c.nextRdyCount)
+	count := atomic.LoadInt64(&c.wantedRdy)
 	if count == c.RDY() || c.IsClosing() {
 		return nil
 	}

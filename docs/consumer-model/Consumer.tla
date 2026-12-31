@@ -15,7 +15,7 @@ CONSTANTS Conn, Busy,  \* connections, and those whose nsqd has messages
           MaxLevel,    \* highest backoff level
           Limit,       \* how many things can go wrong or be changed, 0 is no limit
           Variants     \* mistakes that are put back
-VARIABLES mode,    \* flowing, waiting, testing, stopping, stopped
+VARIABLES mode,    \* flowing, waiting, testing, stopping
           level,   \* backoff level
           mif,     \* max-in-flight
           conn,    \* none, dialing, open, closing
@@ -85,11 +85,10 @@ Closed(c) == /\ conn[c] = "closing" /\ work[c] = 0 /\ ~ans[c]
              /\ conn' = [conn EXCEPT ![c] = "none"]
              /\ LET last == ~Running /\ Live(conn') = {} IN
                 /\ closed' = (closed \/ last)
-                /\ mode' = IF last THEN "stopped" ELSE mode
              /\ want' = IF ~Running THEN want
                         ELSE IF Variant("closingKeepsRdy") THEN CHOOSE f \in Alloc(mode, mif, conn') : TRUE
                         ELSE want
-             /\ UNCHANGED <<level, mif, srv, work, ans, cls, timers, cause, late, left>>
+             /\ UNCHANGED <<mode, level, mif, srv, work, ans, cls, timers, cause, late, left>>
 
 (* Messages *)
 Send(c) == /\ c \in Busy /\ conn[c] = "open" /\ work[c] + (IF ans[c] THEN 1 ELSE 0) < srv[c]
@@ -144,16 +143,15 @@ Turn(c) == /\ Running /\ conn[c] = "open" /\ want[c] = 0
 
 (* Stopping *)
 Stop == /\ Running /\ Spend /\ want' = Zero
-        /\ LET none == Live(conn) = {} IN
-           mode' = (IF none THEN "stopped" ELSE "stopping") /\ closed' = none
+        /\ mode' = "stopping" /\ closed' = (Live(conn) = {})
         /\ UNCHANGED <<level, mif, conn, srv, work, ans, cls, timers, cause, late>>
 WriteCls(c) == /\ ~Running /\ conn[c] = "open" /\ ~cls[c]
                /\ cls' = [cls EXCEPT ![c] = TRUE] /\ srv' = [srv EXCEPT ![c] = 0]
                /\ UNCHANGED <<mode, level, mif, conn, want, work, ans, timers, closed, cause, late, left>>
-\* the handlers take too long. The channel stays open, they can still use it
-GiveUp == /\ mode = "stopping" /\ Spend /\ mode' = "stopped"
-          /\ closed' = Variant("giveUpCloses")
-          /\ UNCHANGED <<level, mif, conn, want, srv, work, ans, cls, timers, cause, late>>
+\* the handlers take too long. The consumer exits, but the channel stays open: they
+\* can still use it. So this changes nothing here
+GiveUp == /\ Variant("giveUpCloses") /\ mode = "stopping" /\ Spend /\ closed' = TRUE
+          /\ UNCHANGED <<mode, level, mif, conn, want, srv, work, ans, cls, timers, cause, late>>
 
 Step == \/ \E c \in Conn : \/ Dial(c) \/ Dialed(c) \/ DialFails(c) \/ Breaks(c) \/ CloseWait(c)
                            \/ Closed(c) \/ Send(c) \/ WriteAnswer(c) \/ WriteRdy(c) \/ Turn(c)
@@ -173,7 +171,7 @@ FairSpec == Spec /\ Fair
 Symmetry == Permutations(Conn)
 
 (* What must always be true *)
-TypeOK == /\ mode \in {"flowing", "waiting", "testing", "stopping", "stopped"}
+TypeOK == /\ mode \in {"flowing", "waiting", "testing", "stopping"}
           /\ level \in 0..MaxLevel /\ mif \in 0..MaxMIF
           /\ conn \in [Conn -> {"none", "dialing", "open", "closing"}]
           /\ \A c \in Conn : want[c] \in 0..MaxMIF /\ srv[c] \in 0..MaxMIF /\ work[c] \in 0..MaxMIF
@@ -201,11 +199,10 @@ NeverOldEndsIt == [][mode = "testing" /\ mode' = "flowing" => tested]_vars
 NeverDialedLate == ~(closed /\ \E c \in Conn : conn[c] = "dialing")
 
 (* What must happen at some time, or never *)
-StopIsFinal == [][(mode = "stopped" => mode' = "stopped")
-                  /\ (mode = "stopping" => mode' \in {"stopping", "stopped"})]_vars
+StopIsFinal == [][mode = "stopping" => mode' = "stopping"]_vars
 \* a level needs a whole wait
 OneStepPerWait == [][level' # level => mode \in {"flowing", "testing"} /\ mode' \in {"flowing", "waiting"}]_vars
-Stops == mode = "stopping" ~> mode = "stopped" /\ closed
+Stops == mode = "stopping" ~> closed
 WaitEnds == mode = "waiting" ~> mode # "waiting"
 Recovers == <>[](Running /\ mif > 0 /\ \E c \in Busy : conn[c] = "open") => <>[](mode = "flowing")
 NoStarving == \A c \in Conn :

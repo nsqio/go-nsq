@@ -58,7 +58,6 @@ func TestConsumerStateTransitions(t *testing.T) {
 		"neutral": answer(answerNeutral),
 		"timer":   (*consumerState).timerFired,
 		"stop":    (*consumerState).stop,
-		"gave up": func(s *consumerState) effects { s.gaveUp(); return effects{} },
 	}
 	// anything that isn't here changes nothing
 	changes := map[state]map[string]state{
@@ -82,10 +81,7 @@ func TestConsumerStateTransitions(t *testing.T) {
 			"neutral": {modeWaiting, testMaxLevel},
 			"stop":    {modeStopping, 0},
 		},
-		{modeStopping, 0}: {
-			"gave up": {modeStopped, 0},
-		},
-		{modeStopped, 0}: {},
+		{modeStopping, 0}: {},
 	}
 	for from, expected := range changes {
 		for name, event := range events {
@@ -396,7 +392,7 @@ func (m *stateSim) apply(name string, before consumerMode, level int, e effects)
 		m.fatalf("level changed from %d without a wait", level)
 	}
 	// StopIsFinal
-	if (before == modeStopping || before == modeStopped) && m.mode < before {
+	if before == modeStopping && m.mode != before {
 		m.fatalf("was %s", before)
 	}
 	// NoneAfterFailure
@@ -421,7 +417,7 @@ func (c *simConn) sendRDY() {
 func (m *stateSim) open(maxRdy int64, busy bool) {
 	mode, level := m.mode, m.level
 	c, e := m.opened(maxRdy)
-	if (c == nil) != (mode == modeStopping || mode == modeStopped) {
+	if (c == nil) != (mode == modeStopping) {
 		m.fatalf("opened returned %v while %s", c, mode)
 	}
 	if c != nil {
@@ -563,8 +559,6 @@ func (m *stateSim) random() {
 					}
 					return e
 				})
-			} else {
-				m.step("gave up", func() effects { m.gaveUp(); return effects{} })
 			}
 		}
 	}
@@ -642,7 +636,7 @@ func TestConsumerStateRandom(t *testing.T) {
 			}
 
 			// Stops
-			m.settle("stopped", func() bool { return m.mode == modeStopped && m.handlersClosed })
+			m.settle("stopped", func() bool { return m.handlersClosed })
 			for m.dialing > 0 {
 				m.dialing--
 				m.open(2500, true)
@@ -653,7 +647,7 @@ func TestConsumerStateRandom(t *testing.T) {
 	// make sure the random events actually get everywhere
 	for _, change := range []string{
 		"flowing to waiting", "waiting to testing", "testing to waiting", "testing to flowing",
-		"flowing to stopping", "waiting to stopping", "testing to stopping", "stopping to stopped",
+		"flowing to stopping", "waiting to stopping", "testing to stopping",
 	} {
 		if reached[change] < 20 {
 			t.Errorf("%s happened only %d times", change, reached[change])
