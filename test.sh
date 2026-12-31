@@ -36,4 +36,9 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
-go test -v -timeout 60s
+# the race detector doesn't support 386
+RACE="-race"
+if [ "$(go env GOARCH)" = "386" ]; then
+    RACE=""
+fi
+go test -v $RACE -timeout 120s
