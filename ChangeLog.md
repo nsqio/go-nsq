@@ -11,6 +11,7 @@
  * consumer: use a state machine for RDY, backoff and stop (see `docs/consumer-state-machine.md`)
    * #326 - fix panic when a connection is made during `Stop`
    * #378/#390 - use all of `MaxInFlight` when it isn't a multiple of the number of connections
+   * #195 - `FullJitterStrategy` no longer backs off for longer than `MaxBackoffDuration`
    * `ChangeMaxInFlight` with a lower value takes effect on existing connections
    * `ChangeMaxInFlight(0)` also pauses a consumer that is in backoff
    * a closing connection gives up its RDY right away, so more than `MaxInFlight` messages can be handled

@@ -274,6 +274,24 @@ func TestConsumerStateSpreads(t *testing.T) {
 	}
 }
 
+// the max level must not depend on random delays (#195)
+func TestConsumerStateFullJitterLevel(t *testing.T) {
+	config := NewConfig()
+	if err := config.Set("backoff_strategy", "full_jitter"); err != nil {
+		t.Fatal(err)
+	}
+	s := newConsumerState(1, config.BackoffStrategy, config.MaxBackoffDuration, rand.New(rand.NewSource(1)))
+	openConns(s, 1)
+	for i := 0; i < 200; i++ {
+		s.answered(answerFailure)
+		s.timerFired()
+	}
+	// 2^7 seconds is more than the default of 2 minutes
+	if s.level != 6 {
+		t.Fatalf("got level %d, want 6", s.level)
+	}
+}
+
 // simConn is both ends of a connection
 type simConn struct {
 	c *stateConn

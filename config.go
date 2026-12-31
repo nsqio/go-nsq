@@ -74,7 +74,8 @@ type FullJitterStrategy struct {
 	rng     *rand.Rand
 }
 
-// Calculate returns a random duration of time [0, 2 ^ attempt]
+// Calculate returns a random duration of time [0, 2 ^ attempt], or exactly 2 ^
+// attempt if that exceeds MaxBackoffDuration
 func (s *FullJitterStrategy) Calculate(attempt int) time.Duration {
 	// lazily initialize the RNG
 	s.rngOnce.Do(func() {
@@ -87,6 +88,10 @@ func (s *FullJitterStrategy) Calculate(attempt int) time.Duration {
 	d := backoffDuration(s.cfg, attempt)
 	if d <= 0 {
 		return 0
+	}
+	if d > s.cfg.MaxBackoffDuration {
+		// not random, otherwise we'd go past the max backoff level by chance
+		return d
 	}
 	return time.Duration(s.rng.Int63n(int64(d)))
 }
