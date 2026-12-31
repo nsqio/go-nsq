@@ -752,8 +752,8 @@ exit:
 	} else {
 		c.log(LogLevelWarning, event("delaying close, messages outstanding", "messages_in_flight", messagesInFlight), "delaying close, %d outstanding messages", messagesInFlight)
 	}
-	c.wg.Done()
 	c.log(LogLevelInfo, event("readLoop exiting"), "readLoop exiting")
+	c.wg.Done()
 }
 
 func (c *Conn) writeLoop() {
@@ -823,8 +823,8 @@ func (c *Conn) writeLoop() {
 	}
 
 exit:
-	c.wg.Done()
 	c.log(LogLevelInfo, event("writeLoop exiting"), "writeLoop exiting")
+	c.wg.Done()
 }
 
 func (c *Conn) close() {
@@ -902,8 +902,8 @@ func (c *Conn) cleanup() {
 
 exit:
 	ticker.Stop()
-	c.wg.Done()
 	c.log(LogLevelInfo, event("finished draining, cleanup exiting"), "finished draining, cleanup exiting")
+	c.wg.Done()
 }
 
 func (c *Conn) waitForCleanup() {
