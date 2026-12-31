@@ -393,9 +393,14 @@ func (w *Producer) close() {
 		return
 	}
 	w.conn.Close()
+	w.resetStateAfterClose()
+}
+
+// resetStateAfterClose returns the producer to StateInit once the router has
+// exited, so the next Publish can connect again. It runs in a goroutine so the
+// caller is not blocked waiting for the router.
+func (w *Producer) resetStateAfterClose() {
 	go func() {
-		// we need to handle this in a goroutine so we don't
-		// block the caller from making progress
 		w.wg.Wait()
 		atomic.StoreInt32(&w.state, StateInit)
 	}()
@@ -505,5 +510,12 @@ func (w *Producer) onConnIOError(c *Conn, err error)    { w.close() }
 func (w *Producer) onConnClose(c *Conn) {
 	w.guard.Lock()
 	defer w.guard.Unlock()
+	// The connection can fail during the handshake, before dial records
+	// StateConnected, so onConnIOError's call to close is a no-op. Once the
+	// router exits, reset the state here as well instead of leaving the
+	// producer stuck in StateConnected with no router.
+	if atomic.CompareAndSwapInt32(&w.state, StateConnected, StateDisconnected) {
+		w.resetStateAfterClose()
+	}
 	close(w.closeChan)
 }
