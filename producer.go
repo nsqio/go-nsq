@@ -551,8 +551,8 @@ func (w *Producer) router() {
 
 exit:
 	w.transactionCleanup()
-	w.wg.Done()
 	w.log(LogLevelInfo, event("exiting router", "nsqd", w.conn.String()), "(%s) exiting router", w.conn.String())
+	w.wg.Done()
 }
 
 func (w *Producer) popTransaction(frameType int32, data []byte) {

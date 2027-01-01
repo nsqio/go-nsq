@@ -29,6 +29,7 @@
  * consumer: don't wait for `nsqlookupd` requests in `Stop`
  * consumer: fix data race between `Stop` and the first `ConnectToNSQLookupd`
  * consumer: close `StopChan` when there are no handlers
+ * producer: fix data race when reconnecting
 
 ### 1.1.0 - 2021-10-25
 

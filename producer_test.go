@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"os"
 	"runtime"
@@ -490,4 +491,79 @@ func BenchmarkProducer(b *testing.B) {
 	b.StartTimer()
 	close(startCh)
 	wg.Wait()
+}
+
+// droppedConn connects and is closed by nsqd, before or after the Producer
+// knows that it's connected
+type droppedConn struct {
+	producerConn // other methods panic
+	w            *Producer
+	early        bool
+}
+
+func (c *droppedConn) String() string { return "dropped" }
+
+func (c *droppedConn) SetLoggerLevel(LogLevel) {}
+
+func (c *droppedConn) SetLoggerForLevel(logger, LogLevel, string) {}
+
+func (c *droppedConn) ConnectWithContext(context.Context) (*IdentifyResponse, error) {
+	if c.early {
+		// this is what readLoop does, it's already running
+		c.w.onConnIOError(nil, io.EOF)
+		go c.w.onConnClose(nil)
+	}
+	return nil, nil
+}
+
+func (c *droppedConn) WriteCommandWithContext(context.Context, *Command) error { return io.EOF }
+
+func (c *droppedConn) Close() error {
+	if !c.early {
+		go c.w.onConnClose(nil)
+	}
+	return nil
+}
+
+func newDroppedProducer(t *testing.T, early bool) (*Producer, *int32) {
+	config := NewConfig()
+	// logging takes a lock, which hides races
+	config.Logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
+	w, err := NewProducer("127.0.0.1:0", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dials := new(int32)
+	w.newConn = func() producerConn {
+		atomic.AddInt32(dials, 1)
+		return &droppedConn{w: w, early: early}
+	}
+	t.Cleanup(w.Stop)
+	return w, dials
+}
+
+// publishUntil publishes until there were that many connections
+func publishUntil(t *testing.T, w *Producer, dials *int32, want int32) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for atomic.LoadInt32(dials) < want {
+			if err := w.Publish("topic", []byte("x")); err == ErrStopped {
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Publish hangs after %d connections", atomic.LoadInt32(dials))
+	}
+}
+
+// the old router still used w.conn when it was replaced (only -race catches
+// it)
+func TestProducerReconnectRace(t *testing.T) {
+	w, dials := newDroppedProducer(t, false)
+	publishUntil(t, w, dials, 100)
 }
