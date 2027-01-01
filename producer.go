@@ -624,8 +624,17 @@ func (w *Producer) log(lvl LogLevel, e logEvent, line string, args ...any) {
 	logger.Output(2, fmt.Sprintf("%-4s %3d %s", lvl, w.id, fmt.Sprintf(line, args...)))
 }
 
-func (w *Producer) onConnResponse(c *Conn, data []byte) { w.responseChan <- data }
-func (w *Producer) onConnError(c *Conn, data []byte)    { w.errorChan <- data }
+// toRouter doesn't block after Stop, when the router might be gone and the
+// connection would never close
+func (w *Producer) toRouter(ch chan []byte, data []byte) {
+	select {
+	case ch <- data:
+	case <-w.exitChan:
+	}
+}
+
+func (w *Producer) onConnResponse(c *Conn, data []byte) { w.toRouter(w.responseChan, data) }
+func (w *Producer) onConnError(c *Conn, data []byte)    { w.toRouter(w.errorChan, data) }
 func (w *Producer) onConnHeartbeat(c *Conn)             {}
 func (w *Producer) onConnIOError(c *Conn, err error)    { w.close() }
 func (w *Producer) onConnClose(c *Conn) {

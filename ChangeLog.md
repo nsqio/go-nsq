@@ -30,6 +30,7 @@
  * consumer: fix data race between `Stop` and the first `ConnectToNSQLookupd`
  * consumer: close `StopChan` when there are no handlers
  * producer: fix data race when reconnecting
+ * producer: fix connection that never closes after `Stop`
 
 ### 1.1.0 - 2021-10-25
 

@@ -1,6 +1,7 @@
 package nsq
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -572,4 +573,70 @@ func TestProducerDroppedWhileConnecting(t *testing.T) {
 func TestProducerReconnectRace(t *testing.T) {
 	w, dials := newDroppedProducer(t, false)
 	publishUntil(t, w, dials, 100)
+}
+
+// a response during Stop was never read, and the connection never closed
+func TestProducerStopClosesConnection(t *testing.T) {
+	const publishes = 3
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var open, answered int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&open, 1)
+			go func() {
+				defer atomic.AddInt32(&open, -1)
+				defer conn.Close()
+				ok := framedResponse(FrameTypeResponse, []byte("OK"))
+				r := bufio.NewReader(conn)
+				r.Discard(4) // magic
+				for i := 0; i <= publishes; i++ {
+					if _, err := r.ReadString('\n'); err != nil {
+						return
+					}
+					var size uint32
+					binary.Read(r, binary.BigEndian, &size)
+					io.CopyN(io.Discard, r, int64(size))
+					if i == 0 { // IDENTIFY
+						conn.Write(ok)
+					}
+				}
+				// not earlier, the first one blocks the router
+				conn.Write(bytes.Repeat(ok, publishes))
+				atomic.AddInt32(&answered, 1)
+				r.ReadByte()
+			}()
+		}
+	}()
+
+	for i := int32(1); i <= 20; i++ { // depends on what select picks
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer(ln.Addr().String(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *ProducerTransaction)
+		for j := 0; j < publishes; j++ {
+			if err := w.PublishAsync("topic", []byte("x"), done); err != nil {
+				t.Fatal(err)
+			}
+		}
+		waitFor(t, "nsqd answers", func() bool { return atomic.LoadInt32(&answered) == i })
+		go func() {
+			<-w.exitChan // only then take the results
+			for j := 0; j < publishes; j++ {
+				<-done
+			}
+		}()
+		w.Stop()
+	}
+	waitFor(t, "nsqd has no connection", func() bool { return atomic.LoadInt32(&open) == 0 })
 }
