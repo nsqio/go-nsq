@@ -878,6 +878,10 @@ func (r *Consumer) updateState(change func(*consumerState) effects) {
 		// no connections left, and there won't be another one
 		r.log(LogLevelInfo, event("stopping handlers"), "stopping handlers")
 		close(r.incomingMessages)
+		if atomic.LoadInt32(&r.runningHandlers) == 0 {
+			// normally the last handler does this
+			go r.exit()
+		}
 	}
 
 	for _, c := range e.startClose {

@@ -28,6 +28,7 @@
  * consumer: fix data race in `FullJitterStrategy` when consumers share a `Config`
  * consumer: don't wait for `nsqlookupd` requests in `Stop`
  * consumer: fix data race between `Stop` and the first `ConnectToNSQLookupd`
+ * consumer: close `StopChan` when there are no handlers
 
 ### 1.1.0 - 2021-10-25
 

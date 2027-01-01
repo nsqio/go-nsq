@@ -744,6 +744,17 @@ func TestConsumerStopWhileConnectingToLookupd(t *testing.T) {
 	<-q.StopChan
 }
 
+// StopChan was never closed
+func TestConsumerStopWithoutHandlers(t *testing.T) {
+	config := NewConfig()
+	config.Logger = nullLogger
+	q, err := NewConsumer("rdy", "ch", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopConsumer(t, q)
+}
+
 // Consumers with the same Config share the strategy (only -race catches it)
 func TestConsumersShareFullJitter(t *testing.T) {
 	config := NewConfig()
