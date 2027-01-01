@@ -160,6 +160,35 @@ func TestConsumerStatePauseWhileTesting(t *testing.T) {
 	}
 }
 
+// less than 0 is the same as 0
+func TestConsumerStateNegativeMaxInFlight(t *testing.T) {
+	s := newTestState(5, 1)
+	conns := openConns(s, 2)
+	s.answered(answerFailure)
+	s.timerFired()
+	s.setMaxInFlight(-1)
+	if got := rdys(conns); got[0] != 0 || got[1] != 0 {
+		t.Fatalf("got RDY %v", got)
+	}
+}
+
+func TestConsumerStateStopTwice(t *testing.T) {
+	s := newTestState(5, 1)
+	conns := openConns(s, 1)
+	if e := s.stop(); len(e.startClose) != 1 {
+		t.Fatal("did not start to close")
+	}
+	if e := s.stop(); len(e.startClose) != 0 {
+		t.Fatal("CLS was sent again")
+	}
+	if e := s.closed(conns[0]); !e.closeHandlers {
+		t.Fatal("did not stop")
+	}
+	if e := s.stop(); e.closeHandlers {
+		t.Fatal("stopped twice") // that would panic
+	}
+}
+
 func TestConsumerStateClosingGivesUpRDY(t *testing.T) {
 	s := newTestState(10, 1)
 	conns := openConns(s, 2)

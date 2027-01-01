@@ -699,6 +699,168 @@ func TestConsumerStopGivesUp(t *testing.T) {
 	waitFor(t, "the connection closes", func() bool { return q.Stats().Connections == 0 })
 }
 
+// nsqd gets one response per message, no matter what the handler does
+func TestConsumerAnswersOnce(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 5
+	n := newRDYNSQD(t, 5)
+	var calls int32
+	later := make(chan *Message, 2)
+	handle := HandlerFunc(func(m *Message) error {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			m.Finish()
+			m.Touch()
+		case 2:
+			m.RequeueWithoutBackoff(0)
+		case 3:
+			m.Finish()
+			return io.ErrUnexpectedEOF
+		case 4:
+			m.DisableAutoResponse()
+			later <- m
+		case 5:
+			m.DisableAutoResponse()
+			later <- m
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	})
+	q := newRDYConsumer(t, config, handle, n)
+	waitFor(t, "the first 3 are answered", func() bool {
+		s := q.Stats()
+		return s.MessagesFinished+s.MessagesRequeued >= 3
+	})
+	m := <-later
+	m.RequeueWithoutBackoff(0)
+	m.Finish()
+	m = <-later
+	m.Finish()
+	m.RequeueWithoutBackoff(0)
+	stopConsumer(t, q)
+	waitFor(t, "nsqd has no connection", func() bool { return atomic.LoadInt32(&n.open) == 0 })
+
+	n.mtx.Lock()
+	var answers []string
+	for _, c := range n.commands {
+		if c == testFinish || strings.HasPrefix(c, "REQ") || strings.HasPrefix(c, "TOUCH") {
+			answers = append(answers, c)
+		}
+	}
+	n.mtx.Unlock()
+	slices.Sort(answers)
+	if want := []string{testFinish, testFinish, testFinish, testRequeue, testRequeue}; !slices.Equal(answers, want) {
+		t.Errorf("nsqd got %q, want %q", answers, want)
+	}
+	if s := q.Stats(); s.MessagesReceived != 5 || s.MessagesFinished != 3 || s.MessagesRequeued != 2 {
+		t.Errorf("got %+v", *s)
+	}
+}
+
+// a connection keeps its RDY until one of the timeouts
+func TestConsumerYieldsAfterTimeout(t *testing.T) {
+	config := NewConfig()
+	config.MaxInFlight = 1
+	nsqds := []*rdyNSQD{newRDYNSQD(t, 0), newRDYNSQD(t, 0)}
+	q := newRDYConsumer(t, config, succeed, nsqds...)
+	defer stopConsumer(t, q)
+	hasRDY := func(c *Conn) bool {
+		q.mtx.RLock()
+		defer q.mtx.RUnlock()
+		return c.state.rdy == 1
+	}
+
+	for name, timestamp := range map[string]func(*Conn) *int64{
+		"low_rdy_idle_timeout": func(c *Conn) *int64 { return &c.lastMsgTimestamp },
+		"low_rdy_timeout":      func(c *Conn) *int64 { return &c.lastRdyTimestamp },
+	} {
+		conns := q.conns()
+		c := conns[slices.IndexFunc(conns, hasRDY)]
+		waitFor(t, "it sends RDY", func() bool { return c.RDY() == 1 })
+		q.updateState(q.redistributeRDY)
+		if !hasRDY(c) {
+			t.Errorf("%s: gave up its RDY too early", name)
+		}
+		atomic.StoreInt64(timestamp(c), 0)
+		q.updateState(q.redistributeRDY)
+		if hasRDY(c) {
+			t.Errorf("%s: did not give up its RDY", name)
+		}
+	}
+}
+
+// stop reconnecting when the nsqd is removed
+func TestConsumerDisconnectWhileReconnecting(t *testing.T) {
+	config := NewConfig()
+	config.LookupdPollInterval = 10 * time.Millisecond
+	n := newRDYNSQD(t, 0)
+	q := newRDYConsumer(t, config, succeed, n)
+	defer stopConsumer(t, q)
+	reconnecting := func() bool {
+		q.mtx.RLock()
+		defer q.mtx.RUnlock()
+		return q.reconnecting[n.addr()]
+	}
+	n.Close()
+	n.closeConns()
+	waitFor(t, "it connects again", reconnecting)
+	if err := q.DisconnectFromNSQD(n.addr()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the loop ends", func() bool { return !reconnecting() })
+	if err := q.DisconnectFromNSQD(n.addr()); err != ErrNotConnected {
+		t.Fatalf("got %v, want %v", err, ErrNotConnected)
+	}
+}
+
+// query nsqlookupd as soon as a connection closes, and don't let an nsqd that
+// doesn't respond hold up the others
+func TestConsumerLookupdReconnects(t *testing.T) {
+	down, up := newRDYNSQD(t, 0), newRDYNSQD(t, 0)
+	down.Close()
+	close(up.identify)
+	lookupd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-NSQ-Content-Type", "nsq; version=1.0")
+		fmt.Fprintf(w, `{"producers":[
+			{"broadcast_address":"127.0.0.1","tcp_port":%d},
+			{"broadcast_address":"127.0.0.1","tcp_port":%d}]}`,
+			down.Addr().(*net.TCPAddr).Port, up.Addr().(*net.TCPAddr).Port)
+	}))
+	defer lookupd.Close()
+
+	config := NewConfig()
+	config.LookupdPollJitter = 0
+	q := newRDYConsumer(t, config, succeed)
+	defer stopConsumer(t, q)
+	if err := q.ConnectToNSQLookupd(lookupd.Listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	for want := int32(1); want <= 2; want++ {
+		waitFor(t, "it connects", func() bool { return atomic.LoadInt32(&up.received) == want })
+		if want == 1 {
+			atomic.StoreInt64(&up.rdy, 0)
+			up.closeConns()
+		}
+	}
+	q.mtx.RLock()
+	defer q.mtx.RUnlock()
+	if len(q.reconnecting) != 0 {
+		t.Error("it also connects again without nsqlookupd")
+	}
+}
+
+// otherwise nsqd closes the connection
+func TestConsumerAnswersHeartbeat(t *testing.T) {
+	n := newRDYNSQD(t, 0)
+	q := newRDYConsumer(t, NewConfig(), succeed, n)
+	defer stopConsumer(t, q)
+	eventually(t, []int64{1}, n)
+	n.mtx.Lock()
+	n.conns[0].Write(framedResponse(FrameTypeResponse, []byte("_heartbeat_")))
+	n.mtx.Unlock()
+	waitFor(t, "nsqd gets NOP", func() bool { return n.count("NOP") == 1 })
+}
+
 // Stop used to wait for the nsqlookupd request to time out (a minute by
 // default, up to 3 times)
 func TestConsumerStopWhileQueryingLookupd(t *testing.T) {

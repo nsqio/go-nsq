@@ -158,6 +158,44 @@ func TestProducerConnectIsBounded(t *testing.T) {
 	}
 }
 
+// a publish without a response has to fail, and the Producer reconnects
+func TestProducerConnectionLost(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var connections int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&connections, 1)
+			r := bufio.NewReader(conn)
+			r.ReadString('\n') // IDENTIFY
+			conn.Write(framedResponse(FrameTypeResponse, []byte("OK")))
+			r.ReadString('\n') // PUB
+			conn.Close()
+		}
+	}()
+
+	config := NewConfig()
+	config.Logger = nullLogger
+	w, err := NewProducer(ln.Addr().String(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	waitFor(t, "it connects again", func() bool {
+		if err := w.Publish("topic", []byte("x")); err == nil {
+			t.Fatal("Publish succeeded without an answer")
+		}
+		return atomic.LoadInt32(&connections) == 3
+	})
+}
+
 func TestProducerPing(t *testing.T) {
 	log.SetOutput(io.Discard)
 	defer log.SetOutput(os.Stdout)

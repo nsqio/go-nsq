@@ -250,3 +250,58 @@ func TestConnSendsRDYBeforeItsAnswer(t *testing.T) {
 		waitForClose()
 	})
 }
+
+// after a failed write the connection stays open until handlers are done, and
+// doesn't block them
+func TestConnClosesAfterLastAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d, w := startWriteLoop(t, 2)
+		w.err = errors.New("broken pipe")
+		closed := false
+		d.onClose = func() { closed = true }
+		close(d.gate)
+
+		finish(c, 1) // fails
+		waitForClose()
+		touched := make(chan struct{})
+		go func() {
+			c.onMessageTouch(NewMessage(MessageID{}, nil))
+			close(touched)
+		}()
+		synctest.Wait()
+		select {
+		case <-touched:
+		default:
+			t.Fatal("TOUCH blocks")
+		}
+		if closed {
+			t.Error("it closed while a handler had a message")
+		}
+		finish(c, 1)
+		waitForClose()
+		if !closed {
+			t.Error("it did not close")
+		}
+	})
+}
+
+// readLoop can still deliver a message until it exits
+func TestConnClosesAfterReadLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, d, _ := startWriteLoop(t, 0)
+		closed := false
+		d.onClose = func() { closed = true }
+		atomic.StoreInt32(&c.readLoopRunning, 1)
+
+		c.close()
+		waitForClose()
+		if closed {
+			t.Error("it closed while readLoop was running")
+		}
+		atomic.StoreInt32(&c.readLoopRunning, 0)
+		waitForClose()
+		if !closed {
+			t.Error("it did not close")
+		}
+	})
+}
