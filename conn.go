@@ -791,8 +791,13 @@ func (c *Conn) writeLoop() {
 
 			c.reportAnswer(resp)
 			// RDY has to go before FIN or REQ, otherwise nsqd can send another
-			// message first
-			err = c.sendRDY()
+			// message first (only if it changed, without a Consumer we never
+			// send RDY)
+			select {
+			case <-c.rdyChan:
+				err = c.sendRDY()
+			default:
+			}
 			if err == nil {
 				err = c.bufferCommand(resp.cmd)
 			}
