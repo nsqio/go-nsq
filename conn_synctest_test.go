@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -180,6 +181,42 @@ func TestConnFlushesBeforeClosing(t *testing.T) {
 			t.Errorf("flushed %v, want all %d at once", got, count)
 		}
 	})
+}
+
+// messages can still arrive while we send the last FIN. writeLoop then closes
+// the connection with others queued, and has to flush the ones it took
+func TestConnFlushesWhenOthersArriveBeforeClosing(t *testing.T) {
+	for _, others := range []int{1, 3} {
+		t.Run(strconv.Itoa(others), func(t *testing.T) {
+			// select decides how many of the others it takes
+			for range 50 {
+				synctest.Test(t, func(t *testing.T) {
+					c, d, w := startWriteLoop(t, 1)
+					closed := false
+					d.onClose = func() {
+						closed = true
+						if w.buf.Len() != 0 {
+							t.Errorf("closed with %d bytes to flush, after %v", w.buf.Len(), w.commands())
+						}
+					}
+
+					finish(c, 1) // blocks at the gate, nothing else in flight
+					atomic.AddInt64(&c.messagesInFlight, int64(others))
+					finish(c, others)
+					c.Close()
+					close(d.gate)
+					waitForClose()
+
+					if !closed {
+						t.Error("the connection did not close")
+					}
+					if len(w.flushes) == 0 {
+						t.Error("the first answer was not sent")
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestConnClosesWhenFlushFails(t *testing.T) {

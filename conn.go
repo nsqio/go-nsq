@@ -771,6 +771,7 @@ exit:
 // and REQ). It only flushes when no more FIN or REQ are queued, because a
 // write to the socket for each one is expensive.
 func (c *Conn) writeLoop() {
+	broken := false // a write failed
 	for {
 		var err error
 		last := false // no other messages in flight
@@ -780,6 +781,11 @@ func (c *Conn) writeLoop() {
 			c.log(LogLevelInfo, event("breaking out of writeLoop"), "breaking out of writeLoop")
 			// Indicate drainReady because we will not pull any more off msgResponseChan
 			close(c.drainReady)
+			if !broken {
+				// there can still be FIN or REQ in the buffer, that we meant
+				// to send with the next one
+				c.flushCommands()
+			}
 			goto exit
 		case cmd := <-c.cmdChan:
 			err = c.bufferCommand(cmd)
@@ -807,6 +813,7 @@ func (c *Conn) writeLoop() {
 			err = c.flushCommands()
 		}
 		if err != nil {
+			broken = true
 			c.log(LogLevelError, event("error sending commands", "error", err), "error sending commands - %s", err)
 		}
 		if err != nil || (last && c.IsClosing()) {
