@@ -483,7 +483,10 @@ retry:
 	if r.config.AuthSecret != "" && r.config.LookupdAuthorization {
 		headers.Set("Authorization", fmt.Sprintf("Bearer %s", r.config.AuthSecret))
 	}
-	err := apiRequestNegotiateV1(r.lookupdHttpClient, "GET", endpoint, headers, &data)
+	err := apiRequestNegotiateV1(r.stopCtx, r.lookupdHttpClient, "GET", endpoint, headers, &data)
+	if r.stopCtx.Err() != nil {
+		return
+	}
 	if err != nil {
 		r.log(LogLevelError, event("error querying nsqlookupd", "lookupd", endpoint, "error", err), "error querying nsqlookupd (%s) - %s", endpoint, err)
 		retries++

@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -695,6 +697,30 @@ func TestConsumerStopGivesUp(t *testing.T) {
 	stopConsumer(t, q)
 	close(finish)
 	waitFor(t, "the connection closes", func() bool { return q.Stats().Connections == 0 })
+}
+
+// Stop used to wait for the nsqlookupd request to time out (a minute by
+// default, up to 3 times)
+func TestConsumerStopWhileQueryingLookupd(t *testing.T) {
+	var requests int32
+	answer := make(chan struct{})
+	lookupd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&requests, 1) > 1 {
+			<-answer
+		}
+		w.Write([]byte(`{"producers":[]}`))
+	}))
+	defer lookupd.Close()
+	defer close(answer)
+
+	config := NewConfig()
+	config.LookupdPollInterval = 10 * time.Millisecond
+	q := newRDYConsumer(t, config, succeed)
+	if err := q.ConnectToNSQLookupd(lookupd.Listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "another request", func() bool { return atomic.LoadInt32(&requests) > 1 })
+	stopConsumer(t, q)
 }
 
 // Consumers with the same Config share the strategy (only -race catches it)
