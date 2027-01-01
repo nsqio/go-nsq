@@ -23,6 +23,7 @@
    * `Stop` requeues messages that no handler has started on after 25 seconds, instead of letting them
      time out
    * only run one reconnect loop per `nsqd`
+   * log state transitions and their cause at the debug level
    * `Stop` and `DisconnectFromNSQD` cancel connection attempts, `ConnectToNSQD` then returns an error
  * fix panic on an empty `IDENTIFY` response
  * consumer: fix data race in `FullJitterStrategy` when consumers share a `Config`

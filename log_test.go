@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newSlogConfig(buf *bytes.Buffer, level slog.Level) *Config {
@@ -40,6 +41,66 @@ func expectFields(t *testing.T, record map[string]any, expected map[string]any) 
 	file, _ := source["file"].(string)
 	if filepath.Base(file) != "log_test.go" {
 		t.Errorf("unexpected source file %q", file)
+	}
+}
+
+func TestConsumerStateLog(t *testing.T) {
+	var buf bytes.Buffer
+	config := newSlogConfig(&buf, slog.LevelDebug)
+	// longer than the test
+	config.BackoffMultiplier = time.Minute
+	q, err := NewConsumer("test_topic", "test_channel", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		event    stateEvent
+		from, to string // empty if there is no transition
+		level    float64
+		msg      string
+	}{
+		{messageSucceeded, "", "", 0, ""},
+		{messageFailed, "flowing", "waiting", 1, "backing off, setting all to RDY 0"},
+		{messageFailed, "", "", 0, ""},
+		{timerFired, "waiting", "testing", 1, "backoff timeout expired, testing with RDY 1"},
+		{messageSucceeded, "testing", "flowing", 0, "exiting backoff"},
+	} {
+		buf.Reset()
+		q.updateState(func(s *consumerState) effects { return s.handle(test.event) })
+
+		if test.from == "" {
+			if buf.Len() != 0 {
+				t.Fatalf("%s: unexpected %q", test.event, buf.String())
+			}
+			continue
+		}
+		var records []map[string]any
+		for dec := json.NewDecoder(&buf); dec.More(); {
+			var record map[string]any
+			if err := dec.Decode(&record); err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, record)
+		}
+		if len(records) != 2 {
+			t.Fatalf("%s: got %d records, want 2: %v", test.event, len(records), records)
+		}
+		for k, v := range map[string]any{
+			"level":         "DEBUG",
+			"msg":           "state changed",
+			"from":          test.from,
+			"to":            test.to,
+			"cause":         test.event.String(),
+			"backoff_level": test.level,
+		} {
+			if records[0][k] != v {
+				t.Errorf("%s: %s is %v, want %v", test.event, k, records[0][k], v)
+			}
+		}
+		if records[1]["level"] != "WARN" || records[1]["msg"] != test.msg {
+			t.Errorf("%s: got %v, want %q", test.event, records[1], test.msg)
+		}
 	}
 }
 

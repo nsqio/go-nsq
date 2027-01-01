@@ -9,9 +9,9 @@ consumer has stopped. These are its rules.
 stateDiagram-v2
     [*] --> flowing
     flowing --> waiting: message failed (level = 1)
-    waiting --> testing: timer
+    waiting --> testing: timer fired
     testing --> flowing: message succeeded, level was 1
-    testing --> waiting: message succeeded (level - 1), or failed (level + 1)
+    testing --> waiting: message succeeded (level - 1), failed (level + 1), or requeued without backoff
     flowing --> stopping: Stop
     waiting --> stopping: Stop
     testing --> stopping: Stop
@@ -23,6 +23,10 @@ stateDiagram-v2
 | `waiting` | 0 |
 | `testing` | 1, or 0 if max-in-flight is 0 |
 | `stopping` | 0, and it never leaves this state |
+
+`next()` has all of these transitions (`TestConsumerStateDiagram` compares it with the diagram), and
+`handle()` has what happens when we enter a state. Each transition is logged with its cause at the
+debug level.
 
 ## Events
 

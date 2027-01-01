@@ -3,6 +3,8 @@ package nsq
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -49,53 +51,43 @@ func TestConsumerStateTransitions(t *testing.T) {
 		mode  consumerMode
 		level int
 	}
-	answer := func(kind answerKind) func(*consumerState) effects {
-		return func(s *consumerState) effects { return s.answered(kind) }
-	}
-	events := map[string]func(*consumerState) effects{
-		"success": answer(answerSuccess),
-		"failure": answer(answerFailure),
-		"neutral": answer(answerNeutral),
-		"timer":   (*consumerState).timerFired,
-		"stop":    (*consumerState).stop,
-	}
 	// anything that isn't here changes nothing
-	changes := map[state]map[string]state{
+	changes := map[state]map[stateEvent]state{
 		{modeFlowing, 0}: {
-			"failure": {modeWaiting, 1},
-			"stop":    {modeStopping, 0},
+			messageFailed: {modeWaiting, 1},
+			stopCalled:    {modeStopping, 0},
 		},
 		{modeWaiting, 2}: {
-			"timer": {modeTesting, 2},
-			"stop":  {modeStopping, 0},
+			timerFired: {modeTesting, 2},
+			stopCalled: {modeStopping, 0},
 		},
 		{modeTesting, 1}: {
-			"success": {modeFlowing, 0},
-			"failure": {modeWaiting, 2},
-			"neutral": {modeWaiting, 1},
-			"stop":    {modeStopping, 0},
+			messageSucceeded: {modeFlowing, 0},
+			messageFailed:    {modeWaiting, 2},
+			messageRequeued:  {modeWaiting, 1},
+			stopCalled:       {modeStopping, 0},
 		},
 		{modeTesting, testMaxLevel}: {
-			"success": {modeWaiting, testMaxLevel - 1},
-			"failure": {modeWaiting, testMaxLevel},
-			"neutral": {modeWaiting, testMaxLevel},
-			"stop":    {modeStopping, 0},
+			messageSucceeded: {modeWaiting, testMaxLevel - 1},
+			messageFailed:    {modeWaiting, testMaxLevel},
+			messageRequeued:  {modeWaiting, testMaxLevel},
+			stopCalled:       {modeStopping, 0},
 		},
 		{modeStopping, 0}: {},
 	}
 	for from, expected := range changes {
-		for name, event := range events {
-			t.Run(fmt.Sprintf("%s %d %s", from.mode, from.level, name), func(t *testing.T) {
+		for ev := messageSucceeded; ev <= stopCalled; ev++ {
+			t.Run(fmt.Sprintf("%s %d %s", from.mode, from.level, ev), func(t *testing.T) {
 				s := newTestState(5, 1)
 				openConns(s, 2)
 				s.mode, s.level = from.mode, from.level
 				s.divide()
 
-				want, ok := expected[name]
+				want, ok := expected[ev]
 				if !ok {
 					want = from
 				}
-				e := event(s)
+				e := s.handle(ev)
 				if got := (state{s.mode, s.level}); got != want {
 					t.Fatalf("got %v, want %v", got, want)
 				}
@@ -106,6 +98,60 @@ func TestConsumerStateTransitions(t *testing.T) {
 					t.Fatalf("timerDelay is %s, want %s", e.timerDelay, delay)
 				}
 			})
+		}
+	}
+}
+
+// TestConsumerStateDiagram compares next with the diagram in
+// docs/consumer-state-machine.md
+func TestConsumerStateDiagram(t *testing.T) {
+	type arrow struct {
+		from, to string
+	}
+	doc, err := os.ReadFile("docs/consumer-state-machine.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := make(map[arrow]string)
+	for _, m := range regexp.MustCompile(`(?m)^ +(\w+) --> (\w+): (.+)$`).FindAllStringSubmatch(string(doc), -1) {
+		labels[arrow{m[1], m[2]}] = m[3]
+	}
+
+	events := make(map[arrow]map[stateEvent]bool)
+	for mode := modeFlowing; mode <= modeStopping; mode++ {
+		for level := 0; level <= testMaxLevel; level++ {
+			if backoff := mode == modeWaiting || mode == modeTesting; backoff != (level > 0) {
+				continue
+			}
+			for ev := messageSucceeded; ev <= stopCalled; ev++ {
+				s := newTestState(5, 1)
+				s.mode, s.level = mode, level
+				to, _ := s.next(ev)
+				if to == mode {
+					continue
+				}
+				a := arrow{mode.String(), to.String()}
+				if events[a] == nil {
+					events[a] = make(map[stateEvent]bool)
+				}
+				events[a][ev] = true
+			}
+		}
+	}
+
+	for a := range events {
+		if _, ok := labels[a]; !ok {
+			t.Errorf("%s --> %s is not in the diagram", a.from, a.to)
+		}
+	}
+	for a, label := range labels {
+		for ev := messageSucceeded; ev <= stopCalled; ev++ {
+			// "message" is only there once per arrow
+			name := strings.TrimPrefix(ev.String(), "message ")
+			if inDiagram := strings.Contains(label, name); inDiagram != events[a][ev] {
+				t.Errorf("%s --> %s for %q: %v in the diagram, %v in the code",
+					a.from, a.to, ev, inDiagram, events[a][ev])
+			}
 		}
 	}
 }
@@ -145,8 +191,8 @@ func TestConsumerStateDivide(t *testing.T) {
 func TestConsumerStatePauseWhileTesting(t *testing.T) {
 	s := newTestState(5, 1)
 	conns := openConns(s, 2)
-	s.answered(answerFailure)
-	s.timerFired()
+	s.handle(messageFailed)
+	s.handle(timerFired)
 	if got := rdys(conns); !slices.Equal(got, []int64{1, 0}) {
 		t.Fatalf("got %v while testing", got)
 	}
@@ -164,8 +210,8 @@ func TestConsumerStatePauseWhileTesting(t *testing.T) {
 func TestConsumerStateNegativeMaxInFlight(t *testing.T) {
 	s := newTestState(5, 1)
 	conns := openConns(s, 2)
-	s.answered(answerFailure)
-	s.timerFired()
+	s.handle(messageFailed)
+	s.handle(timerFired)
 	s.setMaxInFlight(-1)
 	if got := rdys(conns); got[0] != 0 || got[1] != 0 {
 		t.Fatalf("got RDY %v", got)
@@ -175,16 +221,16 @@ func TestConsumerStateNegativeMaxInFlight(t *testing.T) {
 func TestConsumerStateStopTwice(t *testing.T) {
 	s := newTestState(5, 1)
 	conns := openConns(s, 1)
-	if e := s.stop(); len(e.startClose) != 1 {
+	if e := s.handle(stopCalled); len(e.startClose) != 1 {
 		t.Fatal("did not start to close")
 	}
-	if e := s.stop(); len(e.startClose) != 0 {
+	if e := s.handle(stopCalled); len(e.startClose) != 0 {
 		t.Fatal("CLS was sent again")
 	}
 	if e := s.closed(conns[0]); !e.closeHandlers {
 		t.Fatal("did not stop")
 	}
-	if e := s.stop(); e.closeHandlers {
+	if e := s.handle(stopCalled); e.closeHandlers {
 		t.Fatal("stopped twice") // that would panic
 	}
 }
@@ -216,7 +262,7 @@ func TestConsumerStateOpenedKeepsRDY(t *testing.T) {
 func TestConsumerStateClosedTwice(t *testing.T) {
 	s := newTestState(5, 1)
 	c := openConns(s, 1)[0]
-	s.stop()
+	s.handle(stopCalled)
 	s.startedClosing(c)
 	if e := s.closed(c); !e.closeHandlers {
 		t.Fatal("the handlers were not closed")
@@ -230,10 +276,10 @@ func TestConsumerStateClosedTwice(t *testing.T) {
 func TestConsumerStateTestWaitsForConnection(t *testing.T) {
 	s := newTestState(5, 1)
 	c := openConns(s, 1)[0]
-	s.answered(answerFailure)
+	s.handle(messageFailed)
 	s.startedClosing(c)
 	s.closed(c)
-	s.timerFired()
+	s.handle(timerFired)
 	if c, e := s.opened(2500); c.rdy != 1 || !slices.Equal(e.rdyChanged, []*stateConn{c}) {
 		t.Fatalf("got RDY %d, want 1", c.rdy)
 	}
@@ -243,7 +289,7 @@ func TestConsumerStateBackoffDisabled(t *testing.T) {
 	s := newTestState(5, 1)
 	s.maxBackoff = 0
 	conns := openConns(s, 1)
-	if e := s.answered(answerFailure); e.startTimer || s.mode != modeFlowing || conns[0].rdy != 5 {
+	if e := s.handle(messageFailed); e.startTimer || s.mode != modeFlowing || conns[0].rdy != 5 {
 		t.Fatalf("got mode %s, RDY %d", s.mode, conns[0].rdy)
 	}
 }
@@ -271,16 +317,16 @@ func TestConsumerStateTakesTurns(t *testing.T) {
 	}
 
 	// also when every test fails
-	s.answered(answerFailure)
+	s.handle(messageFailed)
 	tested := make(map[*stateConn]bool)
 	for range conns {
-		s.timerFired()
+		s.handle(timerFired)
 		for _, c := range conns {
 			if c.rdy > 0 {
 				tested[c] = true
 			}
 		}
-		s.answered(answerFailure)
+		s.handle(messageFailed)
 	}
 	if len(tested) != len(conns) {
 		t.Fatalf("%d of %d connections were tested", len(tested), len(conns))
@@ -294,8 +340,8 @@ func TestConsumerStateSpreads(t *testing.T) {
 	for seed := int64(0); seed < 100; seed++ {
 		s := newTestState(4, seed)
 		conns := openConns(s, 4)
-		s.answered(answerFailure)
-		s.timerFired()
+		s.handle(messageFailed)
+		s.handle(timerFired)
 		used[slices.IndexFunc(conns, func(c *stateConn) bool { return c.rdy > 0 })] = true
 	}
 	if len(used) != 4 {
@@ -312,8 +358,8 @@ func TestConsumerStateFullJitterLevel(t *testing.T) {
 	s := newConsumerState(1, config.BackoffStrategy, config.MaxBackoffDuration, rand.New(rand.NewSource(1)))
 	openConns(s, 1)
 	for i := 0; i < 200; i++ {
-		s.answered(answerFailure)
-		s.timerFired()
+		s.handle(messageFailed)
+		s.handle(timerFired)
 	}
 	// 2^7 seconds is more than the default of 2 minutes
 	if s.level != 6 {
@@ -486,12 +532,12 @@ func (m *stateSim) startClosing(c *simConn) {
 	})
 }
 
-func (m *stateSim) answer(c *simConn, kind answerKind) {
+func (m *stateSim) answer(c *simConn, ev stateEvent) {
 	c.inFlight--
 	c.answering = true
-	m.step([]string{"success", "failure", "neutral"}[kind], func() effects {
+	m.step(ev.String(), func() effects {
 		mode := m.mode
-		e := m.answered(kind)
+		e := m.handle(ev)
 		if mode != modeWaiting && m.mode == modeWaiting {
 			m.failed = c
 		}
@@ -500,7 +546,7 @@ func (m *stateSim) answer(c *simConn, kind answerKind) {
 }
 
 // progress takes one of the steps that happen by themselves, if possible
-func (m *stateSim) progress(c *simConn, step int, kind answerKind) {
+func (m *stateSim) progress(c *simConn, step int, ev stateEvent) {
 	nothing := func() effects { return effects{} }
 	switch step {
 	case 0: // nsqd sends a message
@@ -513,7 +559,7 @@ func (m *stateSim) progress(c *simConn, step int, kind answerKind) {
 		}
 	case 1: // the handler answers
 		if c.inFlight > 0 && !c.answering {
-			m.answer(c, kind)
+			m.answer(c, ev)
 		}
 	case 2: // writeLoop sends RDY, and then FIN or REQ
 		if c.answering || c.sent != c.want {
@@ -551,7 +597,7 @@ func btoi(b bool) int {
 func (m *stateSim) fireTimer() {
 	if m.timers > 0 {
 		m.timers--
-		m.step("timer", m.timerFired)
+		m.step("timer", func() effects { return m.handle(timerFired) })
 	}
 }
 
@@ -563,11 +609,11 @@ func (m *stateSim) random() {
 	switch n := m.rng.Intn(100); {
 	case n < 70:
 		if c != nil {
-			kind := answerSuccess
+			ev := messageSucceeded
 			if m.rng.Intn(4) == 0 {
-				kind = answerKind(m.rng.Intn(3))
+				ev = stateEvent(m.rng.Intn(3))
 			}
-			m.progress(c, m.rng.Intn(progressSteps), kind)
+			m.progress(c, m.rng.Intn(progressSteps), ev)
 		}
 	case n < 80:
 		m.fireTimer()
@@ -600,7 +646,7 @@ func (m *stateSim) random() {
 							open = append(open, c)
 						}
 					}
-					e := m.stop()
+					e := m.handle(stopCalled)
 					if !slices.Equal(e.startClose, open) {
 						m.fatalf("CLS for %d of %d connections", len(e.startClose), len(open))
 					}
@@ -624,7 +670,7 @@ func (m *stateSim) settle(what string, done func() bool) {
 		})
 		for _, c := range slices.Clone(m.conns) {
 			for step := 0; step < progressSteps; step++ {
-				m.progress(c, step, answerSuccess)
+				m.progress(c, step, messageSucceeded)
 			}
 		}
 	}
@@ -679,7 +725,7 @@ func TestConsumerStateRandom(t *testing.T) {
 						return c.sent > 0 || c.inFlight > 0
 					})
 				})
-				m.step("stop", m.stop)
+				m.step("stop", func() effects { return m.handle(stopCalled) })
 			}
 
 			// Stops

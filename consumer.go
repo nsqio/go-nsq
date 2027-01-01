@@ -713,20 +713,20 @@ func (r *Consumer) onConnMessageRequeued(c *Conn, msg *Message) {
 }
 
 func (r *Consumer) onConnBackoff(c *Conn) {
-	r.onAnswer(answerFailure)
+	r.onAnswer(messageFailed)
 }
 
 func (r *Consumer) onConnContinue(c *Conn) {
-	r.onAnswer(answerNeutral)
+	r.onAnswer(messageRequeued)
 }
 
 func (r *Consumer) onConnResume(c *Conn) {
-	r.onAnswer(answerSuccess)
+	r.onAnswer(messageSucceeded)
 }
 
-func (r *Consumer) onAnswer(kind answerKind) {
+func (r *Consumer) onAnswer(ev stateEvent) {
 	r.updateState(func(s *consumerState) effects {
-		return s.answered(kind)
+		return s.handle(ev)
 	})
 }
 
@@ -849,7 +849,6 @@ func (r *Consumer) reconnected(addr string) bool {
 // held and must not block.
 func (r *Consumer) updateState(change func(*consumerState) effects) {
 	r.mtx.Lock()
-	before := r.state.mode
 	e := change(r.state)
 	// NOTE: these don't block, and have to happen in the order of the events
 	for _, c := range e.rdyChanged {
@@ -858,21 +857,11 @@ func (r *Consumer) updateState(change func(*consumerState) effects) {
 	if e.startTimer {
 		time.AfterFunc(e.timerDelay, r.onBackoffTimeout)
 	}
-	mode, level, maxInFlight := r.state.mode, r.state.level, r.state.maxInFlight
+	maxInFlight := r.state.maxInFlight
 	r.mtx.Unlock()
 
-	switch {
-	case e.startTimer:
-		r.log(LogLevelWarning, event("backing off, setting all to RDY 0",
-			"delay", e.timerDelay, "backoff_level", level),
-			"backing off for %s (backoff level %d), setting all to RDY 0",
-			e.timerDelay, level)
-	case before == modeTesting && mode == modeFlowing:
-		r.log(LogLevelWarning, event("exiting backoff", "max_in_flight", maxInFlight),
-			"exiting backoff, max in flight %d", maxInFlight)
-	case before == modeWaiting && mode == modeTesting:
-		r.log(LogLevelWarning, event("backoff timeout expired, testing with RDY 1"),
-			"backoff timeout expired, testing with RDY 1")
+	if e.transition != nil {
+		r.logTransition(e.transition, e.timerDelay, maxInFlight)
 	}
 	if e.closeHandlers {
 		// no connections left, and there won't be another one
@@ -892,8 +881,28 @@ func (r *Consumer) updateState(change func(*consumerState) effects) {
 	}
 }
 
+func (r *Consumer) logTransition(t *transition, delay time.Duration, maxInFlight int64) {
+	r.log(LogLevelDebug, event("state changed",
+		"from", t.from.String(), "to", t.to.String(), "cause", t.event.String(), "backoff_level", t.level),
+		"state %s -> %s (%s, backoff level %d)", t.from, t.to, t.event, t.level)
+
+	switch t.to {
+	case modeWaiting:
+		r.log(LogLevelWarning, event("backing off, setting all to RDY 0",
+			"delay", delay, "backoff_level", t.level),
+			"backing off for %s (backoff level %d), setting all to RDY 0",
+			delay, t.level)
+	case modeTesting:
+		r.log(LogLevelWarning, event("backoff timeout expired, testing with RDY 1"),
+			"backoff timeout expired, testing with RDY 1")
+	case modeFlowing:
+		r.log(LogLevelWarning, event("exiting backoff", "max_in_flight", maxInFlight),
+			"exiting backoff, max in flight %d", maxInFlight)
+	}
+}
+
 func (r *Consumer) onBackoffTimeout() {
-	r.updateState((*consumerState).timerFired)
+	r.updateState(func(s *consumerState) effects { return s.handle(timerFired) })
 }
 
 func (r *Consumer) rdyLoop() {
@@ -942,7 +951,7 @@ func (r *Consumer) Stop() {
 	r.updateState(func(s *consumerState) effects {
 		// cancel connection attempts
 		r.cancelStop()
-		e := s.stop()
+		e := s.handle(stopCalled)
 		if !e.closeHandlers {
 			// early enough to finish before we exit
 			time.AfterFunc(r.returnTimeout, r.returnMessages)

@@ -34,15 +34,39 @@ func (m consumerMode) String() string {
 	return "invalid"
 }
 
-// answerKind is how a handler answered a message
-type answerKind int
+// stateEvent is an event that can change the mode
+type stateEvent int
 
 const (
-	answerSuccess answerKind = iota
-	answerFailure
-	// requeued without backoff
-	answerNeutral
+	messageSucceeded stateEvent = iota
+	messageFailed
+	messageRequeued // without backoff
+	timerFired
+	stopCalled
 )
+
+func (ev stateEvent) String() string {
+	switch ev {
+	case messageSucceeded:
+		return "message succeeded"
+	case messageFailed:
+		return "message failed"
+	case messageRequeued:
+		return "message requeued without backoff"
+	case timerFired:
+		return "timer fired"
+	case stopCalled:
+		return "Stop"
+	}
+	return "invalid"
+}
+
+// transition is a change of mode
+type transition struct {
+	event    stateEvent
+	from, to consumerMode
+	level    int // after the transition
+}
 
 // stateConn is what consumerState knows about a connection
 type stateConn struct {
@@ -62,6 +86,9 @@ func (c *stateConn) canReceive() bool {
 
 // effects is what the Consumer has to do after an event
 type effects struct {
+	// nil if the mode didn't change
+	transition *transition
+
 	// open connections with a new rdy
 	rdyChanged []*stateConn
 
@@ -80,9 +107,9 @@ type effects struct {
 // consumerState decides the RDY of every connection, backoff, and when a
 // Consumer has stopped. It does no I/O, and starts no goroutines or timers.
 //
-// It's not safe for concurrent use. The caller has to hold a lock, also
-// while it carries out the returned effects so that newer ones can't overtake
-// them (startClose and closeHandlers can wait).
+// It's not safe for concurrent use. The caller has to hold a lock, also while
+// it carries out the returned effects so that newer ones can't overtake them
+// (startClose and closeHandlers can wait).
 //
 // NOTE: docs/consumer-model has a model of this, change them together
 type consumerState struct {
@@ -158,55 +185,77 @@ func (s *consumerState) closed(c *stateConn) effects {
 	return s.divide()
 }
 
-// answered has to be called before sending the FIN or REQ of a message. The
-// new RDY count has to go first, otherwise nsqd can send another message.
-func (s *consumerState) answered(kind answerKind) effects {
+// next has all of the transitions, without side effects. Events that aren't
+// listed for a mode are ignored.
+func (s *consumerState) next(ev stateEvent) (consumerMode, int) {
+	if ev == stopCalled {
+		return modeStopping, 0
+	}
+
 	switch s.mode {
 	case modeFlowing:
-		if kind == answerFailure && s.canRaiseLevel() {
-			s.level++
-			return s.wait()
+		if ev == messageFailed && s.canRaiseLevel() {
+			return modeWaiting, s.level + 1
 		}
+
+	case modeWaiting:
+		// ignore messages that were already in flight, otherwise many failures
+		// at once immediately result in max backoff
+		if ev == timerFired {
+			return modeTesting, s.level
+		}
+
 	case modeTesting:
-		switch kind {
-		case answerSuccess:
-			s.level--
-			if s.level == 0 {
-				s.mode = modeFlowing
-				return s.divide()
+		switch ev {
+		case messageSucceeded:
+			if s.level == 1 {
+				return modeFlowing, 0
 			}
-		case answerFailure:
+			return modeWaiting, s.level - 1
+		case messageFailed:
 			if s.canRaiseLevel() {
-				s.level++
+				return modeWaiting, s.level + 1
 			}
+			return modeWaiting, s.level
+		case messageRequeued:
+			return modeWaiting, s.level
 		}
-		return s.wait()
+
+	case modeStopping:
+		// permanent, the timer can still fire
 	}
-	// while waiting, ignore messages that were already in flight, otherwise
-	// many failures at once immediately result in max backoff
-	return effects{}
+	return s.mode, s.level
 }
 
 func (s *consumerState) canRaiseLevel() bool {
 	return s.strategy.Calculate(s.level+1) <= s.maxBackoff
 }
 
-func (s *consumerState) wait() effects {
-	s.mode = modeWaiting
-	e := s.divide()
-	e.startTimer = true
-	e.timerDelay = min(s.strategy.Calculate(s.level), s.maxBackoff)
-	return e
-}
-
-// timerFired is called when the backoff timer fires. There's never more than
-// one, so we only have to ignore it after stop.
-func (s *consumerState) timerFired() effects {
-	if s.mode != modeWaiting {
+// handle is the only place that changes mode and level.
+//
+// NOTE: this has to happen before sending the FIN or REQ of a message. The new
+// RDY count has to go first, otherwise nsqd can send another message.
+func (s *consumerState) handle(ev stateEvent) effects {
+	mode, level := s.next(ev)
+	if mode == s.mode {
 		return effects{}
 	}
-	s.mode = modeTesting
-	return s.divide()
+	t := &transition{event: ev, from: s.mode, to: mode, level: level}
+	s.mode, s.level = mode, level
+
+	var e effects
+	switch mode {
+	case modeFlowing, modeTesting:
+		e = s.divide()
+	case modeWaiting:
+		e = s.divide()
+		e.startTimer = true
+		e.timerDelay = min(s.strategy.Calculate(level), s.maxBackoff)
+	case modeStopping:
+		e = s.closeAll()
+	}
+	e.transition = t
+	return e
 }
 
 func (s *consumerState) setMaxInFlight(n int64) effects {
@@ -247,13 +296,8 @@ func (s *consumerState) takeTurns(yields func(*stateConn) bool) effects {
 	return e
 }
 
-// stop is permanent
-func (s *consumerState) stop() effects {
-	if !s.running() {
-		return effects{}
-	}
-	s.mode = modeStopping
-	s.level = 0
+// closeAll asks to send CLS to every open connection
+func (s *consumerState) closeAll() effects {
 	if len(s.conns) == 0 {
 		return effects{closeHandlers: true}
 	}
