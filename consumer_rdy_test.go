@@ -723,6 +723,27 @@ func TestConsumerStopWhileQueryingLookupd(t *testing.T) {
 	stopConsumer(t, q)
 }
 
+// Stop might already be waiting for the goroutine this starts (only -race
+// catches it)
+func TestConsumerStopWhileConnectingToLookupd(t *testing.T) {
+	config := NewConfig()
+	// logging takes a lock, which hides races
+	config.Logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
+	q := newRDYConsumer(t, config, succeed)
+	requested := make(chan struct{})
+	lookupd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(requested)
+		time.Sleep(20 * time.Millisecond) // waiting for Stop would hide the race
+	}))
+	defer lookupd.Close()
+	go func() {
+		<-requested
+		q.Stop()
+	}()
+	q.ConnectToNSQLookupd(lookupd.Listener.Addr().String())
+	<-q.StopChan
+}
+
 // Consumers with the same Config share the strategy (only -race catches it)
 func TestConsumersShareFullJitter(t *testing.T) {
 	config := NewConfig()

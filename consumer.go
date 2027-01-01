@@ -346,6 +346,11 @@ func (r *Consumer) ConnectToNSQLookupd(addr string) error {
 	atomic.StoreInt32(&r.connectedFlag, 1)
 
 	r.mtx.Lock()
+	// check again with the lock held, so that Stop can't miss wg.Add below
+	if r.stopCtx.Err() != nil {
+		r.mtx.Unlock()
+		return errConsumerStopped
+	}
 	for _, x := range r.lookupdHTTPAddrs {
 		if x == parsedAddr {
 			r.mtx.Unlock()
@@ -371,12 +376,14 @@ func (r *Consumer) ConnectToNSQLookupd(addr string) error {
 	}
 
 	numLookupd := len(r.lookupdHTTPAddrs)
+	if numLookupd == 1 {
+		r.wg.Add(1)
+	}
 	r.mtx.Unlock()
 
 	// if this is the first one, kick off the go loop
 	if numLookupd == 1 {
 		r.queryLookupd()
-		r.wg.Add(1)
 		go r.lookupdLoop()
 	}
 
