@@ -3,6 +3,7 @@ package nsq
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -149,4 +150,16 @@ func TestConnSetRDY(t *testing.T) {
 	c.SetRDY(1)
 	c.WriteCommand(Ready(1))
 	waitFor(t, "it gets all messages", func() bool { return atomic.LoadInt32(&d.messages) == 5 })
+}
+
+// this used to panic
+func TestConnEmptyIdentifyResponse(t *testing.T) {
+	addr, _ := serveHandshake(t, FrameTypeResponse, nil)
+	config := NewConfig()
+	config.Logger = nullLogger
+	c := NewConn(addr, config, &noopConnDelegate{})
+	if _, err := c.Connect(); errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	c.Close()
 }

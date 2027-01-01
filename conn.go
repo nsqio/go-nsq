@@ -547,7 +547,7 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 
 	// check to see if the server was able to respond w/ capabilities
 	// i.e. it was a JSON response
-	if data[0] != '{' {
+	if len(data) == 0 || data[0] != '{' {
 		return nil, nil
 	}
 
