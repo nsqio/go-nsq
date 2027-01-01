@@ -25,6 +25,7 @@
    * only run one reconnect loop per `nsqd`
    * `Stop` and `DisconnectFromNSQD` cancel connection attempts, `ConnectToNSQD` then returns an error
  * fix panic on an empty `IDENTIFY` response
+ * consumer: fix data race in `FullJitterStrategy` when consumers share a `Config`
 
 ### 1.1.0 - 2021-10-25
 

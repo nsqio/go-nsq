@@ -71,6 +71,7 @@ type FullJitterStrategy struct {
 	cfg *Config
 
 	rngOnce sync.Once
+	rngMtx  sync.Mutex // Consumers can share a Config
 	rng     *rand.Rand
 }
 
@@ -93,6 +94,8 @@ func (s *FullJitterStrategy) Calculate(attempt int) time.Duration {
 		// not random, otherwise we'd go past the max backoff level by chance
 		return d
 	}
+	s.rngMtx.Lock()
+	defer s.rngMtx.Unlock()
 	return time.Duration(s.rng.Int63n(int64(d)))
 }
 

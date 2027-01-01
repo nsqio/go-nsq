@@ -696,3 +696,28 @@ func TestConsumerStopGivesUp(t *testing.T) {
 	close(finish)
 	waitFor(t, "the connection closes", func() bool { return q.Stats().Connections == 0 })
 }
+
+// Consumers with the same Config share the strategy (only -race catches it)
+func TestConsumersShareFullJitter(t *testing.T) {
+	config := NewConfig()
+	config.Logger = nullLogger
+	if err := config.Set("backoff_strategy", "full_jitter"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		q, err := NewConsumer("rdy", "ch", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer q.exit()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				q.config.BackoffStrategy.Calculate(1)
+			}
+		}()
+	}
+	wg.Wait()
+}
