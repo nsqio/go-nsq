@@ -494,9 +494,10 @@ func (w *Producer) dial(ctx context.Context) error {
 		w.log(LogLevelError, event("error connecting to nsqd", "nsqd", w.addr, "error", err), "(%s) error connecting to nsqd - %s", w.addr, err)
 		return err
 	}
-	atomic.StoreInt32(&w.state, StateConnected)
 	w.closeChan = make(chan int)
 	w.wg.Add(1)
+	// set this last, close waits for the router once it's set
+	atomic.StoreInt32(&w.state, StateConnected)
 	go w.router()
 
 	return nil

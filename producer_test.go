@@ -561,6 +561,12 @@ func publishUntil(t *testing.T, w *Producer, dials *int32, want int32) {
 	}
 }
 
+// nsqd closes the connection before the Producer knows that it is connected
+func TestProducerDroppedWhileConnecting(t *testing.T) {
+	w, dials := newDroppedProducer(t, true)
+	publishUntil(t, w, dials, 3)
+}
+
 // the old router still used w.conn when it was replaced (only -race catches
 // it)
 func TestProducerReconnectRace(t *testing.T) {
