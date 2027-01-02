@@ -167,7 +167,7 @@ type dropDuringConnectConn struct {
 
 func (c *dropDuringConnectConn) String() string { return "drop" }
 
-func (c *dropDuringConnectConn) connect(context.Context) (*IdentifyResponse, error) {
+func (c *dropDuringConnectConn) ConnectWithContext(context.Context) (*IdentifyResponse, error) {
 	if c.drop {
 		c.drop = false
 		c.w.onConnIOError(nil, errors.New("connection reset"))
@@ -176,7 +176,7 @@ func (c *dropDuringConnectConn) connect(context.Context) (*IdentifyResponse, err
 	return nil, nil
 }
 
-func (c *dropDuringConnectConn) WriteCommand(*Command) error {
+func (c *dropDuringConnectConn) WriteCommandWithContext(context.Context, *Command) error {
 	go c.w.onConnResponse(nil, []byte("OK"))
 	return nil
 }
@@ -208,6 +208,8 @@ func TestProducerPublishAfterDropDuringConnect(t *testing.T) {
 		case <-time.After(time.Minute):
 			t.Fatal("first publish did not finish")
 		}
+		// the router can sleep before it exits, see transactionCleanup
+		time.Sleep(time.Second)
 		synctest.Wait()
 
 		if state := atomic.LoadInt32(&w.state); state != StateInit {
