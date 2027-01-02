@@ -53,10 +53,18 @@ type Conn struct {
 	messagesInFlight int64
 	maxRdyCount      int64
 	rdyCount         int64
+	wantedRdy        int64 // rdyCount is the last one sent, see requestRDY
 	lastRdyTimestamp int64
 	lastMsgTimestamp int64
 
-	mtx sync.Mutex
+	// writeSem serializes commands. It is a channel rather than a mutex so that
+	// waiting for it can be abandoned.
+	writeSem chan struct{}
+	// writeErr is the error of the first failed command write, which may have
+	// been partial. Guarded by writeSem.
+	writeErr error
+	// number of buffered commands, guarded by writeSem
+	unflushed int
 
 	config *Config
 
@@ -65,6 +73,9 @@ type Conn struct {
 	addr    string
 
 	delegate ConnDelegate
+
+	// set by Consumer, guarded by its mtx
+	state *stateConn
 
 	logger   []logger
 	logLvl   LogLevel
@@ -76,6 +87,7 @@ type Conn struct {
 
 	cmdChan         chan *Command
 	msgResponseChan chan *msgResponse
+	rdyChan         chan struct{} // wantedRdy changed
 	exitChan        chan int
 	drainReady      chan int
 
@@ -85,6 +97,14 @@ type Conn struct {
 
 	readLoopRunning int32
 }
+
+const (
+	// number of FIN and REQ that can queue without blocking handlers, nsqd
+	// redelivers these if the connection breaks
+	maxUnsentAnswers = 64
+	// flush at least this often, even if more commands are queued
+	maxUnflushedCommands = 64
+)
 
 // NewConn returns a new Conn instance
 func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
@@ -97,11 +117,14 @@ func NewConn(addr string, config *Config, delegate ConnDelegate) *Conn {
 		config:   config,
 		delegate: delegate,
 
+		writeSem: make(chan struct{}, 1),
+
 		maxRdyCount:      2500,
 		lastMsgTimestamp: time.Now().UnixNano(),
 
 		cmdChan:         make(chan *Command),
-		msgResponseChan: make(chan *msgResponse),
+		msgResponseChan: make(chan *msgResponse, maxUnsentAnswers),
+		rdyChan:         make(chan struct{}, 1),
 		exitChan:        make(chan int),
 		drainReady:      make(chan int),
 
@@ -186,15 +209,18 @@ func (c *Conn) getLogLevel() LogLevel {
 	return c.logLvl
 }
 
-// Connect dials and bootstraps the nsqd connection
-// (including IDENTIFY) and returns the IdentifyResponse
+// Connect calls [Conn.ConnectWithContext] with [context.Background].
 func (c *Conn) Connect() (*IdentifyResponse, error) {
-	return c.connect(context.Background())
+	return c.ConnectWithContext(context.Background())
 }
 
-// connect is Connect, abandoning the attempt if ctx is done before the
-// connection is established. ctx has no effect on the connection after that.
-func (c *Conn) connect(ctx context.Context) (resp *IdentifyResponse, err error) {
+// ConnectWithContext dials and bootstraps the nsqd connection
+// (including IDENTIFY) and returns the IdentifyResponse
+//
+// The attempt is abandoned, and an error wrapping ctx.Err() returned, if ctx is
+// done before the connection is established. ctx has no effect on the
+// connection after that.
+func (c *Conn) ConnectWithContext(ctx context.Context) (resp *IdentifyResponse, err error) {
 	dialer := &net.Dialer{
 		LocalAddr: c.config.LocalAddr,
 		Timeout:   c.config.DialTimeout,
@@ -205,6 +231,8 @@ func (c *Conn) connect(ctx context.Context) (resp *IdentifyResponse, err error) 
 		return nil, err
 	}
 	c.conn = conn.(*net.TCPConn)
+	c.writeErr = nil
+	c.unflushed = 0
 	c.r = conn
 	c.w = conn
 
@@ -297,6 +325,28 @@ func (c *Conn) SetRDY(rdy int64) {
 	}
 }
 
+// requestRDY makes writeLoop send a RDY count, without blocking. If it's
+// called again before that, only the last count is sent.
+func (c *Conn) requestRDY(count int64) {
+	atomic.StoreInt64(&c.wantedRdy, count)
+	select {
+	case c.rdyChan <- struct{}{}:
+	default:
+	}
+}
+
+// sendRDY sends the last requested RDY count, if it changed. Only writeLoop
+// calls it.
+func (c *Conn) sendRDY() error {
+	count := atomic.LoadInt64(&c.wantedRdy)
+	if count == c.RDY() || c.IsClosing() {
+		return nil
+	}
+	c.SetRDY(count)
+	c.log(LogLevelDebug, event("sending RDY", "rdy", count), "sending RDY %d", count)
+	return c.bufferCommand(Ready(int(count)))
+}
+
 // MaxRDY returns the nsqd negotiated maximum
 // RDY count that it will accept for this connection
 func (c *Conn) MaxRDY() int64 {
@@ -337,24 +387,104 @@ func (c *Conn) Write(p []byte) (int, error) {
 	return c.w.Write(p)
 }
 
-// WriteCommand is a goroutine safe method to write a Command
-// to this connection, and flush.
+// WriteCommand calls [Conn.WriteCommandWithContext] with [context.Background].
 func (c *Conn) WriteCommand(cmd *Command) error {
-	c.mtx.Lock()
+	return c.WriteCommandWithContext(context.Background(), cmd)
+}
 
-	_, err := cmd.WriteTo(c)
-	if err != nil {
-		goto exit
+// WriteCommandWithContext is a goroutine safe method to write a Command
+// to this connection, and flush.
+//
+// ctx bounds only how long the caller waits. The write itself is bounded by
+// Config.WriteTimeout, and failing to complete it closes the connection. No
+// further commands are written after a failed one, as `nsqd` would read them as
+// part of a partially written command.
+//
+// If ctx is done before the write starts, including while waiting for another
+// write to finish, nothing is written and ctx.Err() is returned.
+//
+// If ctx is done during the write, ctx.Err() is returned and the write carries
+// on, so the command may still reach `nsqd`. A failure of that write is reported
+// only to the delegate. cmd may be reused as soon as this method returns.
+func (c *Conn) WriteCommandWithContext(ctx context.Context, cmd *Command) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	err = c.Flush()
+	select {
+	case c.writeSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	// select picks at random when the semaphore and ctx are both ready
+	if err := ctx.Err(); err != nil {
+		<-c.writeSem
+		return err
+	}
 
-exit:
-	c.mtx.Unlock()
+	if ctx.Done() == nil {
+		return c.writeAndRelease(cmd, true)
+	}
+
+	// the write may outlive this call, so it needs its own copy
+	cmd = cmd.clone()
+	result := make(chan error, 1)
+	go func() { result <- c.writeAndRelease(cmd, true) }()
+
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// bufferCommand writes cmd without flushing it, up to maxUnflushedCommands
+func (c *Conn) bufferCommand(cmd *Command) error {
+	c.writeSem <- struct{}{}
+	return c.writeAndRelease(cmd, false)
+}
+
+// flushCommands flushes what bufferCommand wrote
+func (c *Conn) flushCommands() error {
+	c.writeSem <- struct{}{}
+	return c.writeAndRelease(nil, true)
+}
+
+// writeAndRelease writes cmd, releases writeSem and reports any error to the
+// delegate. The caller must hold writeSem.
+func (c *Conn) writeAndRelease(cmd *Command, flush bool) error {
+	var err error
+	if c.writeErr != nil {
+		err = fmt.Errorf("connection broken by an earlier write - %w", c.writeErr)
+	} else if err = c.writeCommand(cmd, flush); err != nil {
+		c.writeErr = err
+		// so that readLoop notices too, even if nothing else is written
+		c.conn.Close()
+	}
+	<-c.writeSem
 	if err != nil {
 		c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 		c.delegate.OnIOError(c, err)
 	}
 	return err
+}
+
+// writeCommand writes cmd (if any), and flushes when asked to or when there
+// are maxUnflushedCommands. The caller must hold writeSem.
+func (c *Conn) writeCommand(cmd *Command, flush bool) error {
+	c.conn.SetWriteDeadline(time.Now().Add(c.config.WriteTimeout))
+	if cmd != nil {
+		// not c.Write, that extends the deadline for each part of cmd
+		if _, err := cmd.WriteTo(c.w); err != nil {
+			return err
+		}
+		c.unflushed++
+	}
+	if c.unflushed == 0 || (!flush && c.unflushed < maxUnflushedCommands) {
+		return nil
+	}
+	c.unflushed = 0
+	return c.Flush()
 }
 
 type flusher interface {
@@ -401,7 +531,7 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 		return nil, ErrIdentify{err.Error()}
 	}
 
-	err = c.WriteCommand(cmd)
+	err = c.WriteCommandWithContext(context.Background(), cmd)
 	if err != nil {
 		return nil, ErrIdentify{err.Error()}
 	}
@@ -417,7 +547,7 @@ func (c *Conn) identify() (*IdentifyResponse, error) {
 
 	// check to see if the server was able to respond w/ capabilities
 	// i.e. it was a JSON response
-	if data[0] != '{' {
+	if len(data) == 0 || data[0] != '{' {
 		return nil, nil
 	}
 
@@ -536,7 +666,7 @@ func (c *Conn) auth(secret string) error {
 		return err
 	}
 
-	err = c.WriteCommand(cmd)
+	err = c.WriteCommandWithContext(context.Background(), cmd)
 	if err != nil {
 		return err
 	}
@@ -586,7 +716,7 @@ func (c *Conn) readLoop() {
 		if frameType == FrameTypeResponse && bytes.Equal(data, []byte("_heartbeat_")) {
 			c.log(LogLevelDebug, event("heartbeat received"), "heartbeat received")
 			c.delegate.OnHeartbeat(c)
-			err := c.WriteCommand(Nop())
+			err := c.WriteCommandWithContext(context.Background(), Nop())
 			if err != nil {
 				c.log(LogLevelError, event("IO error", "error", err), "IO error - %s", err)
 				c.delegate.OnIOError(c, err)
@@ -633,67 +763,89 @@ exit:
 	} else {
 		c.log(LogLevelWarning, event("delaying close, messages outstanding", "messages_in_flight", messagesInFlight), "delaying close, %d outstanding messages", messagesInFlight)
 	}
-	c.wg.Done()
 	c.log(LogLevelInfo, event("readLoop exiting"), "readLoop exiting")
+	c.wg.Done()
 }
 
+// writeLoop sends the commands that can't block their caller (RDY, TOUCH, FIN
+// and REQ). It only flushes when no more FIN or REQ are queued, because a
+// write to the socket for each one is expensive.
 func (c *Conn) writeLoop() {
+	broken := false // a write failed
 	for {
+		var err error
+		last := false // no other messages in flight
+
 		select {
 		case <-c.exitChan:
 			c.log(LogLevelInfo, event("breaking out of writeLoop"), "breaking out of writeLoop")
 			// Indicate drainReady because we will not pull any more off msgResponseChan
 			close(c.drainReady)
+			if !broken {
+				// there can still be FIN or REQ in the buffer, that we meant
+				// to send with the next one
+				c.flushCommands()
+			}
 			goto exit
 		case cmd := <-c.cmdChan:
-			err := c.WriteCommand(cmd)
-			if err != nil {
-				c.log(LogLevelError, event("error sending command", "command", cmd.String(), "error", err),
-					"error sending command %s - %s", cmd, err)
-				c.close()
-				continue
-			}
+			err = c.bufferCommand(cmd)
+		case <-c.rdyChan:
+			err = c.sendRDY()
 		case resp := <-c.msgResponseChan:
 			// Decrement this here so it is correct even if we can't respond to nsqd
-			msgsInFlight := atomic.AddInt64(&c.messagesInFlight, -1)
+			last = atomic.AddInt64(&c.messagesInFlight, -1) == 0
 
-			if resp.success {
-				if c.logEnabled(LogLevelDebug) {
-					c.log(LogLevelDebug, event("FIN", "msg_id", string(resp.msg.ID[:])), "FIN %s", resp.msg.ID)
-				}
-				c.delegate.OnMessageFinished(c, resp.msg)
-				c.delegate.OnResume(c)
-			} else {
-				if c.logEnabled(LogLevelDebug) {
-					c.log(LogLevelDebug, event("REQ", "msg_id", string(resp.msg.ID[:])), "REQ %s", resp.msg.ID)
-				}
-				c.delegate.OnMessageRequeued(c, resp.msg)
-				if resp.backoff {
-					c.delegate.OnBackoff(c)
-				} else {
-					c.delegate.OnContinue(c)
-				}
+			c.reportAnswer(resp)
+			// RDY has to go before FIN or REQ, otherwise nsqd can send another
+			// message first (only if it changed, without a Consumer we never
+			// send RDY)
+			select {
+			case <-c.rdyChan:
+				err = c.sendRDY()
+			default:
 			}
+			if err == nil {
+				err = c.bufferCommand(resp.cmd)
+			}
+		}
 
-			err := c.WriteCommand(resp.cmd)
-			if err != nil {
-				c.log(LogLevelError, event("error sending command", "command", resp.cmd.String(), "error", err),
-					"error sending command %s - %s", resp.cmd, err)
-				c.close()
-				continue
-			}
-
-			if msgsInFlight == 0 &&
-				atomic.LoadInt32(&c.closeFlag) == 1 {
-				c.close()
-				continue
-			}
+		if err == nil && len(c.msgResponseChan) == 0 {
+			err = c.flushCommands()
+		}
+		if err != nil {
+			broken = true
+			c.log(LogLevelError, event("error sending commands", "error", err), "error sending commands - %s", err)
+		}
+		if err != nil || (last && c.IsClosing()) {
+			c.close()
 		}
 	}
 
 exit:
-	c.wg.Done()
 	c.log(LogLevelInfo, event("writeLoop exiting"), "writeLoop exiting")
+	c.wg.Done()
+}
+
+// reportAnswer calls the delegate for a FIN or REQ
+func (c *Conn) reportAnswer(resp *msgResponse) {
+	if resp.success {
+		if c.logEnabled(LogLevelDebug) {
+			c.log(LogLevelDebug, event("FIN", "msg_id", string(resp.msg.ID[:])), "FIN %s", resp.msg.ID)
+		}
+		c.delegate.OnMessageFinished(c, resp.msg)
+		c.delegate.OnResume(c)
+		return
+	}
+
+	if c.logEnabled(LogLevelDebug) {
+		c.log(LogLevelDebug, event("REQ", "msg_id", string(resp.msg.ID[:])), "REQ %s", resp.msg.ID)
+	}
+	c.delegate.OnMessageRequeued(c, resp.msg)
+	if resp.backoff {
+		c.delegate.OnBackoff(c)
+	} else {
+		c.delegate.OnContinue(c)
+	}
 }
 
 func (c *Conn) close() {
@@ -771,8 +923,8 @@ func (c *Conn) cleanup() {
 
 exit:
 	ticker.Stop()
-	c.wg.Done()
 	c.log(LogLevelInfo, event("finished draining, cleanup exiting"), "finished draining, cleanup exiting")
+	c.wg.Done()
 }
 
 func (c *Conn) waitForCleanup() {

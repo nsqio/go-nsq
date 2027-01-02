@@ -32,6 +32,9 @@ type defaultsHandler interface {
 
 // BackoffStrategy defines a strategy for calculating the duration of time
 // a consumer should backoff for a given attempt
+//
+// NOTE: this is called with a lock held, Calculate must not call methods of
+// the Consumer
 type BackoffStrategy interface {
 	Calculate(attempt int) time.Duration
 }
@@ -68,10 +71,12 @@ type FullJitterStrategy struct {
 	cfg *Config
 
 	rngOnce sync.Once
+	rngMtx  sync.Mutex // Consumers can share a Config
 	rng     *rand.Rand
 }
 
-// Calculate returns a random duration of time [0, 2 ^ attempt]
+// Calculate returns a random duration of time [0, 2 ^ attempt], or exactly 2 ^
+// attempt if that exceeds MaxBackoffDuration
 func (s *FullJitterStrategy) Calculate(attempt int) time.Duration {
 	// lazily initialize the RNG
 	s.rngOnce.Do(func() {
@@ -85,6 +90,12 @@ func (s *FullJitterStrategy) Calculate(attempt int) time.Duration {
 	if d <= 0 {
 		return 0
 	}
+	if d > s.cfg.MaxBackoffDuration {
+		// not random, otherwise we'd go past the max backoff level by chance
+		return d
+	}
+	s.rngMtx.Lock()
+	defer s.rngMtx.Unlock()
 	return time.Duration(s.rng.Int63n(int64(d)))
 }
 

@@ -5,6 +5,33 @@
  * Go 1.21 or later is now required.
  * `Config.Logger` for structured logging with `log/slog` (defaults to `slog.Default()`)
  * deprecate `SetLogger`, `SetLoggerForLevel` and `SetLoggerLevel`
+ * #360 - `context.Context` support with `WithContext` variants of the `Producer` and `Conn` methods (thanks @Ulminator)
+ * #311 - `ProducerPool` to publish to multiple `nsqd` with retries
+ * `Publisher`, `DeferredPublisher` and `MultiPublisher` interfaces
+ * consumer: flush queued `FIN` and `REQ` together, without blocking handlers (if a connection breaks,
+   more messages that were already finished can be redelivered)
+ * consumer: use a state machine for RDY, backoff and stop (see `docs/consumer-state-machine.md`)
+   * #326 - fix panic when a connection is made during `Stop`
+   * #378/#390 - use all of `MaxInFlight` when it isn't a multiple of the number of connections
+   * #195 - `FullJitterStrategy` no longer backs off for longer than `MaxBackoffDuration`
+   * `ChangeMaxInFlight` with a lower value takes effect on existing connections
+   * `ChangeMaxInFlight(0)` also pauses a consumer that is in backoff
+   * a closing connection gives up its RDY right away, so more than `MaxInFlight` messages can be handled
+     until its own are done
+   * `BackoffStrategy.Calculate` must not call methods of the `Consumer`
+   * `Conn.RDY` can briefly return the old count after `ChangeMaxInFlight`
+   * `Stop` requeues messages that no handler has started on after 25 seconds, instead of letting them
+     time out
+   * only run one reconnect loop per `nsqd`
+   * log state transitions and their cause at the debug level
+   * `Stop` and `DisconnectFromNSQD` cancel connection attempts, `ConnectToNSQD` then returns an error
+ * fix panic on an empty `IDENTIFY` response
+ * consumer: fix data race in `FullJitterStrategy` when consumers share a `Config`
+ * consumer: don't wait for `nsqlookupd` requests in `Stop`
+ * consumer: fix data race between `Stop` and the first `ConnectToNSQLookupd`
+ * consumer: close `StopChan` when there are no handlers
+ * producer: fix data race when reconnecting
+ * producer: fix connection that never closes after `Stop`
 
 ### 1.1.0 - 2021-10-25
 

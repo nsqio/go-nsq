@@ -1,12 +1,14 @@
 package nsq
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"os"
 	"runtime"
@@ -154,6 +156,44 @@ func TestProducerConnectIsBounded(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("connect took %s", elapsed)
 	}
+}
+
+// a publish without a response has to fail, and the Producer reconnects
+func TestProducerConnectionLost(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var connections int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&connections, 1)
+			r := bufio.NewReader(conn)
+			r.ReadString('\n') // IDENTIFY
+			conn.Write(framedResponse(FrameTypeResponse, []byte("OK")))
+			r.ReadString('\n') // PUB
+			conn.Close()
+		}
+	}()
+
+	config := NewConfig()
+	config.Logger = nullLogger
+	w, err := NewProducer(ln.Addr().String(), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	waitFor(t, "it connects again", func() bool {
+		if err := w.Publish("topic", []byte("x")); err == nil {
+			t.Fatal("Publish succeeded without an answer")
+		}
+		return atomic.LoadInt32(&connections) == 3
+	})
 }
 
 func TestProducerPing(t *testing.T) {
@@ -427,7 +467,7 @@ func (m *mockProducerConn) SetLoggerLevel(lvl LogLevel) {}
 
 func (m *mockProducerConn) SetLoggerForLevel(logger logger, level LogLevel, format string) {}
 
-func (m *mockProducerConn) connect(context.Context) (*IdentifyResponse, error) {
+func (m *mockProducerConn) ConnectWithContext(context.Context) (*IdentifyResponse, error) {
 	return &IdentifyResponse{}, nil
 }
 
@@ -436,7 +476,7 @@ func (m *mockProducerConn) Close() error {
 	return nil
 }
 
-func (m *mockProducerConn) WriteCommand(cmd *Command) error {
+func (m *mockProducerConn) WriteCommandWithContext(_ context.Context, cmd *Command) error {
 	if bytes.Equal(cmd.Name, []byte("PUB")) || bytes.Equal(cmd.Name, []byte("DPUB")) ||
 		bytes.Equal(cmd.Name, []byte("MPUB")) {
 		m.pubCh <- struct{}{}
@@ -490,4 +530,151 @@ func BenchmarkProducer(b *testing.B) {
 	b.StartTimer()
 	close(startCh)
 	wg.Wait()
+}
+
+// droppedConn connects and is closed by nsqd, before or after the Producer
+// knows that it's connected
+type droppedConn struct {
+	producerConn // other methods panic
+	w            *Producer
+	early        bool
+}
+
+func (c *droppedConn) String() string { return "dropped" }
+
+func (c *droppedConn) SetLoggerLevel(LogLevel) {}
+
+func (c *droppedConn) SetLoggerForLevel(logger, LogLevel, string) {}
+
+func (c *droppedConn) ConnectWithContext(context.Context) (*IdentifyResponse, error) {
+	if c.early {
+		// this is what readLoop does, it's already running
+		c.w.onConnIOError(nil, io.EOF)
+		go c.w.onConnClose(nil)
+	}
+	return nil, nil
+}
+
+func (c *droppedConn) WriteCommandWithContext(context.Context, *Command) error { return io.EOF }
+
+func (c *droppedConn) Close() error {
+	if !c.early {
+		go c.w.onConnClose(nil)
+	}
+	return nil
+}
+
+func newDroppedProducer(t *testing.T, early bool) (*Producer, *int32) {
+	config := NewConfig()
+	// logging takes a lock, which hides races
+	config.Logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
+	w, err := NewProducer("127.0.0.1:0", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dials := new(int32)
+	w.newConn = func() producerConn {
+		atomic.AddInt32(dials, 1)
+		return &droppedConn{w: w, early: early}
+	}
+	t.Cleanup(w.Stop)
+	return w, dials
+}
+
+// publishUntil publishes until there were that many connections
+func publishUntil(t *testing.T, w *Producer, dials *int32, want int32) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for atomic.LoadInt32(dials) < want {
+			if err := w.Publish("topic", []byte("x")); err == ErrStopped {
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Publish hangs after %d connections", atomic.LoadInt32(dials))
+	}
+}
+
+// nsqd closes the connection before the Producer knows that it is connected
+func TestProducerDroppedWhileConnecting(t *testing.T) {
+	w, dials := newDroppedProducer(t, true)
+	publishUntil(t, w, dials, 3)
+}
+
+// the old router still used w.conn when it was replaced (only -race catches
+// it)
+func TestProducerReconnectRace(t *testing.T) {
+	w, dials := newDroppedProducer(t, false)
+	publishUntil(t, w, dials, 100)
+}
+
+// a response during Stop was never read, and the connection never closed
+func TestProducerStopClosesConnection(t *testing.T) {
+	const publishes = 3
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var open, answered int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			atomic.AddInt32(&open, 1)
+			go func() {
+				defer atomic.AddInt32(&open, -1)
+				defer conn.Close()
+				ok := framedResponse(FrameTypeResponse, []byte("OK"))
+				r := bufio.NewReader(conn)
+				r.Discard(4) // magic
+				for i := 0; i <= publishes; i++ {
+					if _, err := r.ReadString('\n'); err != nil {
+						return
+					}
+					var size uint32
+					binary.Read(r, binary.BigEndian, &size)
+					io.CopyN(io.Discard, r, int64(size))
+					if i == 0 { // IDENTIFY
+						conn.Write(ok)
+					}
+				}
+				// not earlier, the first one blocks the router
+				conn.Write(bytes.Repeat(ok, publishes))
+				atomic.AddInt32(&answered, 1)
+				r.ReadByte()
+			}()
+		}
+	}()
+
+	for i := int32(1); i <= 20; i++ { // depends on what select picks
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer(ln.Addr().String(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan *ProducerTransaction)
+		for j := 0; j < publishes; j++ {
+			if err := w.PublishAsync("topic", []byte("x"), done); err != nil {
+				t.Fatal(err)
+			}
+		}
+		waitFor(t, "nsqd answers", func() bool { return atomic.LoadInt32(&answered) == i })
+		go func() {
+			<-w.exitChan // only then take the results
+			for j := 0; j < publishes; j++ {
+				<-done
+			}
+		}()
+		w.Stop()
+	}
+	waitFor(t, "nsqd has no connection", func() bool { return atomic.LoadInt32(&open) == 0 })
 }

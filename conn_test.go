@@ -3,8 +3,10 @@ package nsq
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -119,4 +121,45 @@ func TestConnConnectClosesConnectionOnFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// finishDelegate finishes all messages, like using Conn without a Consumer
+type finishDelegate struct {
+	noopConnDelegate
+	messages int32
+}
+
+func (d *finishDelegate) OnMessage(_ *Conn, m *Message) {
+	atomic.AddInt32(&d.messages, 1)
+	go m.Finish()
+}
+
+// without a Consumer, the first FIN used to send RDY 0
+func TestConnSetRDY(t *testing.T) {
+	n := newRDYNSQD(t, 5)
+	close(n.identify)
+	config := NewConfig()
+	config.Logger = nullLogger
+	d := &finishDelegate{}
+	c := NewConn(n.addr(), config, d)
+	if _, err := c.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.WriteCommand(Subscribe("rdy", "ch"))
+	c.SetRDY(1)
+	c.WriteCommand(Ready(1))
+	waitFor(t, "it gets all messages", func() bool { return atomic.LoadInt32(&d.messages) == 5 })
+}
+
+// this used to panic
+func TestConnEmptyIdentifyResponse(t *testing.T) {
+	addr, _ := serveHandshake(t, FrameTypeResponse, nil)
+	config := NewConfig()
+	config.Logger = nullLogger
+	c := NewConn(addr, config, &noopConnDelegate{})
+	if _, err := c.Connect(); errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	c.Close()
 }
