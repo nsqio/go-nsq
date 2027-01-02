@@ -157,6 +157,80 @@ func (c *replyConn) WriteCommand(*Command) error {
 	return nil
 }
 
+// dropDuringConnectConn drops its connection while connect is still returning,
+// before Producer records that it is connected.
+type dropDuringConnectConn struct {
+	timeoutConn
+	w    *Producer
+	drop bool
+}
+
+func (c *dropDuringConnectConn) String() string { return "drop" }
+
+func (c *dropDuringConnectConn) connect(context.Context) (*IdentifyResponse, error) {
+	if c.drop {
+		c.drop = false
+		c.w.onConnIOError(nil, errors.New("connection reset"))
+		go c.w.onConnClose(nil)
+	}
+	return nil, nil
+}
+
+func (c *dropDuringConnectConn) WriteCommand(*Command) error {
+	go c.w.onConnResponse(nil, []byte("OK"))
+	return nil
+}
+
+// A connection can close during the handshake, before the Producer records that
+// it is connected, so onConnIOError's close is a no-op. Once its router exits,
+// later publishes must reconnect instead of blocking on the dead connection.
+func TestProducerPublishAfterDropDuringConnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := NewConfig()
+		config.Logger = nullLogger
+		w, err := NewProducer("127.0.0.1:4150", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Stop()
+
+		dials := 0 // guarded by w.guard
+		w.newConn = func() producerConn {
+			dials++
+			return &dropDuringConnectConn{w: w, drop: dials == 1}
+		}
+
+		first := make(chan error, 1)
+		go func() { first <- w.Publish("write_test", []byte("test")) }()
+		synctest.Wait()
+		select {
+		case <-first:
+		case <-time.After(time.Minute):
+			t.Fatal("first publish did not finish")
+		}
+		synctest.Wait()
+
+		if state := atomic.LoadInt32(&w.state); state != StateInit {
+			t.Fatalf("state is %d, want StateInit", state)
+		}
+
+		second := make(chan error, 1)
+		go func() { second <- w.Publish("write_test", []byte("test")) }()
+		synctest.Wait()
+		select {
+		case err := <-second:
+			if err != nil {
+				t.Errorf("publish after drop failed: %v", err)
+			}
+		case <-time.After(time.Minute):
+			t.Fatal("publish blocked on a connection with no router")
+		}
+		if dials != 2 {
+			t.Errorf("dialed %d times, want 2", dials)
+		}
+	})
+}
+
 // A connection made by a Ping can drop, and be cleaned up, before the result of
 // the attempt is delivered. A Publish made then must not be handed that result,
 // as there is no longer a router to take its message.
