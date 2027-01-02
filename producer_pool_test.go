@@ -1,6 +1,7 @@
 package nsq
 
 import (
+	"context"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -58,12 +59,21 @@ func TestProducerPoolPublish(t *testing.T) {
 	}
 	publishers := map[string]func(*testing.T, *ProducerPool) error{
 		"Publish": func(t *testing.T, p *ProducerPool) error {
-			return p.Publish("topic", []byte("body"))
+			return p.PublishWithContext(context.Background(), "topic", []byte("body"))
 		},
 		"DeferredPublish": func(t *testing.T, p *ProducerPool) error {
-			return p.DeferredPublish("topic", time.Second, []byte("body"))
+			return p.DeferredPublishWithContext(context.Background(), "topic", time.Second, []byte("body"))
 		},
 		"MultiPublish": func(t *testing.T, p *ProducerPool) error {
+			return p.MultiPublishWithContext(context.Background(), "topic", [][]byte{[]byte("body")})
+		},
+		"Publish without context": func(t *testing.T, p *ProducerPool) error {
+			return p.Publish("topic", []byte("body"))
+		},
+		"DeferredPublish without context": func(t *testing.T, p *ProducerPool) error {
+			return p.DeferredPublish("topic", time.Second, []byte("body"))
+		},
+		"MultiPublish without context": func(t *testing.T, p *ProducerPool) error {
 			return p.MultiPublish("topic", [][]byte{[]byte("body")})
 		},
 	}
@@ -86,7 +96,7 @@ func TestProducerPoolRoundRobinWrap(t *testing.T) {
 	// beyond math.MaxInt32, and about to wrap around
 	for _, next := range []uint32{1 << 31, ^uint32(0)} {
 		p.next = next
-		if err := p.Publish("topic", []byte("body")); err != nil {
+		if err := p.PublishWithContext(context.Background(), "topic", []byte("body")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -98,9 +108,9 @@ func TestProducerPoolEmpty(t *testing.T) {
 	}
 	p := &ProducerPool{}
 	for _, err := range []error{
-		p.Publish("topic", nil),
-		p.DeferredPublish("topic", time.Second, nil),
-		p.MultiPublish("topic", nil),
+		p.PublishWithContext(context.Background(), "topic", nil),
+		p.DeferredPublishWithContext(context.Background(), "topic", time.Second, nil),
+		p.MultiPublishWithContext(context.Background(), "topic", nil),
 	} {
 		if !errors.Is(err, errNoProducers) {
 			t.Errorf("unexpected error %v", err)
@@ -123,9 +133,9 @@ func TestProducerPoolInvalidTopic(t *testing.T) {
 	p := newTestPool(t, nodeOK)
 	body := []byte("body")
 	for _, err := range []error{
-		p.Publish("bad topic", body),
-		p.DeferredPublish("bad topic", time.Second, body),
-		p.MultiPublish("bad topic", [][]byte{body}),
+		p.PublishWithContext(context.Background(), "bad topic", body),
+		p.DeferredPublishWithContext(context.Background(), "bad topic", time.Second, body),
+		p.MultiPublishWithContext(context.Background(), "bad topic", [][]byte{body}),
 	} {
 		if !errors.Is(err, errInvalidTopic) {
 			t.Errorf("unexpected error %v", err)

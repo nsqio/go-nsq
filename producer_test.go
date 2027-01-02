@@ -427,7 +427,7 @@ func (m *mockProducerConn) SetLoggerLevel(lvl LogLevel) {}
 
 func (m *mockProducerConn) SetLoggerForLevel(logger logger, level LogLevel, format string) {}
 
-func (m *mockProducerConn) connect(context.Context) (*IdentifyResponse, error) {
+func (m *mockProducerConn) ConnectWithContext(context.Context) (*IdentifyResponse, error) {
 	return &IdentifyResponse{}, nil
 }
 
@@ -436,7 +436,7 @@ func (m *mockProducerConn) Close() error {
 	return nil
 }
 
-func (m *mockProducerConn) WriteCommand(cmd *Command) error {
+func (m *mockProducerConn) WriteCommandWithContext(_ context.Context, cmd *Command) error {
 	if bytes.Equal(cmd.Name, []byte("PUB")) || bytes.Equal(cmd.Name, []byte("DPUB")) ||
 		bytes.Equal(cmd.Name, []byte("MPUB")) {
 		m.pubCh <- struct{}{}
