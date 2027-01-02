@@ -298,6 +298,32 @@ func (r *Consumer) perConnMaxInFlight() int64 {
 	return int64(math.Min(math.Max(1, s), b))
 }
 
+// maxInFlightForConn distributes the remainder of MaxInFlight across connections.
+// Ordering by address keeps the assignment stable despite randomized map iteration.
+func (r *Consumer) maxInFlightForConn(conn *Conn) int64 {
+	count := r.perConnMaxInFlight()
+	maxInFlight := int(r.getMaxInFlight())
+	r.mtx.RLock()
+	defer r.mtx.RUnlock()
+	n := len(r.connections)
+	if n == 0 || maxInFlight <= n {
+		return count
+	}
+	remainder := maxInFlight % n
+	if remainder > 0 {
+		rank := 0
+		for _, c := range r.connections {
+			if c.String() < conn.String() {
+				rank++
+			}
+		}
+		if rank < remainder {
+			count++
+		}
+	}
+	return count
+}
+
 // IsStarved indicates whether any connections for this consumer are blocked on processing
 // before being able to receive more messages (ie. RDY count of 0 and not exiting)
 func (r *Consumer) IsStarved() bool {
@@ -842,7 +868,7 @@ func (r *Consumer) startStopContinueBackoff(conn *Conn, signal backoffSignal) {
 		count := r.perConnMaxInFlight()
 		r.log(LogLevelWarning, event("exiting backoff, returning all to RDY", "rdy", count), "exiting backoff, returning all to RDY %d", count)
 		for _, c := range r.conns() {
-			r.updateRDY(c, count)
+			r.updateRDY(c, r.maxInFlightForConn(c))
 		}
 	} else if r.backoffCounter > 0 {
 		// start or continue backoff
@@ -927,7 +953,7 @@ func (r *Consumer) maybeUpdateRDY(conn *Conn) {
 		return
 	}
 
-	count := r.perConnMaxInFlight()
+	count := r.maxInFlightForConn(conn)
 	r.log(LogLevelDebug, event("sending RDY", "nsqd", conn.String(), "rdy", count), "(%s) sending RDY %d", conn, count)
 	if err := r.updateRDY(conn, count); err != nil {
 		r.log(LogLevelWarning, event("error sending RDY", "nsqd", conn.String(), "rdy", count, "error", err), "(%s) error sending RDY %d: %v", conn, count, err)
